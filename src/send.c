@@ -93,7 +93,7 @@ static int post_message(WxConf *c, const char *body, char *err, size_t errlen)
     yyjson_doc *doc = NULL;
     int ret;
 
-    if (wx_ilink_post_json(c, "ilink/bot/sendmessage", body, 20, &doc, err,
+    if (wx_ilink_post_json(c, "ilink/bot/sendmessage", body, 20000, &doc, err,
                            errlen) != 0) {
         return POST_ERROR;
     }
@@ -140,7 +140,7 @@ int wx_ilink_send(WxConf *c, const char *text, char *err, size_t errlen)
     {
         char rerr[512] = "";
         int got = 0;
-        int rrc = wx_ilink_poll(c, 40, &got, rerr, sizeof(rerr));
+        int rrc = wx_ilink_poll(c, 40000, &got, NULL, rerr, sizeof(rerr));
 
         if (rrc == WX_ILINK_TOKEN_EXPIRED) {
             snprintf(err, errlen, "bot_token 已失效（ret=-14）");
@@ -227,7 +227,7 @@ int wx_send_ensure_context(WxConf *c)
     printf("还没有会话凭据：请在微信里给 ClawBot 发任意一条消息，"
            "正在等待（最多 40 秒）…\n");
     fflush(stdout);
-    rc = wx_ilink_bind(c, 40, &got, err, sizeof(err));
+    rc = wx_ilink_bind(c, 40000, &got, err, sizeof(err));
     if (rc == WX_ILINK_TOKEN_EXPIRED) {
         fprintf(stderr, "bot_token 已失效，请重新运行 wxpush login\n");
         return -1;

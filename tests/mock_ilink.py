@@ -6,7 +6,10 @@
 
 环境变量：
   MOCK_LOG      日志文件路径
-  MOCK_UPDATES  getupdates 行为：message（默认）/ empty / expired / error
+  MOCK_UPDATES  getupdates 行为：message（默认）/ empty / expired / error /
+                script（按 MOCK_UPDATES_SCRIPT 的顺序逐次响应，之后重复最后一步）
+  MOCK_UPDATES_SCRIPT  script 模式的 JSON 文件路径或 JSON 字符串，元素为
+                {"delay_ms": 可选延迟毫秒, "json": 响应对象, "status": 可选状态码}
   MOCK_SEND     sendmessage 行为：ok（默认）/ error / expired / http500 /
                 fail-once（第一次返错，之后成功）
   MOCK_QR       get_qrcode_status 行为：confirmed（默认）/ expired / wait
@@ -18,6 +21,7 @@ import json
 import os
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -28,6 +32,20 @@ QR_MODE = os.environ.get("MOCK_QR", "confirmed")
 
 LOG_LOCK = threading.Lock()
 SEND_COUNT = 0
+UPDATES_INDEX = 0
+
+
+def load_updates_script():
+    raw = os.environ.get("MOCK_UPDATES_SCRIPT", "")
+    if not raw:
+        return []
+    if os.path.isfile(raw):
+        with open(raw, encoding="utf-8") as fp:
+            return json.load(fp)
+    return json.loads(raw)
+
+
+UPDATES_SCRIPT = load_updates_script() if UPDATES_MODE == "script" else []
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -42,6 +60,7 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeDecodeError):
             body = body_bytes.decode("utf-8", "replace")
         entry = {
+            "ts": time.time(),
             "method": self.command,
             "path": urlparse(self.path).path,
             "query": parse_qs(urlparse(self.path).query),
@@ -64,18 +83,43 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send_json(self, payload, status=200):
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # 客户端超时后已断开
 
     def _send_raw(self, data, status=500):
-        self.send_response(status)
-        self.send_header("Content-Type", "text/plain")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _next_script_step(self):
+        global UPDATES_INDEX
+        with LOG_LOCK:
+            idx = UPDATES_INDEX
+            UPDATES_INDEX += 1
+        if not UPDATES_SCRIPT:
+            return {}
+        if idx >= len(UPDATES_SCRIPT):
+            return UPDATES_SCRIPT[-1]
+        return UPDATES_SCRIPT[idx]
+
+    def _handle_script_updates(self):
+        step = self._next_script_step()
+        delay_ms = step.get("delay_ms", 0)
+        if delay_ms:
+            time.sleep(delay_ms / 1000.0)
+        payload = step.get("json", {"ret": 0, "msgs": []})
+        self._send_json(payload, status=step.get("status", 200))
 
     def do_GET(self):
         self._record(b"")
@@ -113,7 +157,9 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
 
         if path.endswith("/getupdates"):
-            if UPDATES_MODE == "empty":
+            if UPDATES_MODE == "script":
+                self._handle_script_updates()
+            elif UPDATES_MODE == "empty":
                 self._send_json(
                     {"ret": 0, "get_updates_buf": "buf-1", "msgs": []}
                 )

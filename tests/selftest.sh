@@ -8,6 +8,7 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/wxpush-test.XXXXXX")
 LOG="$WORK/mock.log"
 PORTFILE="$WORK/port"
 MOCK_PID=""
+DAEMON_PID=""
 PORT=""
 PASS=0
 FAIL=0
@@ -24,7 +25,16 @@ stop_mock() {
     fi
 }
 
+stop_daemon() {
+    if [ -n "$DAEMON_PID" ]; then
+        kill "$DAEMON_PID" 2>/dev/null
+        wait "$DAEMON_PID" 2>/dev/null
+        DAEMON_PID=""
+    fi
+}
+
 cleanup() {
+    stop_daemon
     stop_mock
     rm -rf "$WORK"
 }
@@ -32,9 +42,11 @@ trap cleanup EXIT
 
 start_mock() {
     local um="${1:-message}" sm="${2:-ok}" qm="${3:-confirmed}"
+    local script="${4:-}"
     stop_mock
     rm -f "$LOG" "$PORTFILE"
     MOCK_LOG="$LOG" MOCK_UPDATES="$um" MOCK_SEND="$sm" MOCK_QR="$qm" \
+        MOCK_UPDATES_SCRIPT="$script" \
         python3 "$ROOT/tests/mock_ilink.py" --port-file "$PORTFILE" \
         >"$WORK/mock.out" 2>&1 &
     MOCK_PID=$!
@@ -95,6 +107,80 @@ check_log() {
 
 conf_mode() {
     stat -f '%Lp' "$1" 2>/dev/null || stat -c '%a' "$1" 2>/dev/null
+}
+
+# ---- daemon 辅助：后台进程、日志等待与请求间隔断言 ----
+
+count_updates() { grep -c '/getupdates' "$LOG" 2>/dev/null || true; }
+
+wait_updates() { # $1 需要的 getupdates 次数，$2 最多等待的 50ms 轮数
+    local need="$1" tries="${2:-100}" i
+    for ((i = 0; i < tries; i++)); do
+        [ "$(count_updates)" -ge "$need" ] && return 0
+        sleep 0.05
+    done
+    return 1
+}
+
+start_daemon() {
+    stop_daemon
+    : >"$WORK/dout"
+    : >"$WORK/derr"
+    "$BIN" daemon "$@" >"$WORK/dout" 2>"$WORK/derr" &
+    DAEMON_PID=$!
+}
+
+# $1 描述，$2 次数，$3 等待轮数
+check_updates() {
+    if wait_updates "$2" "${3:-100}"; then
+        ok "$1"
+    else
+        bad "$1（只有 $(count_updates) 次 getupdates）"
+    fi
+}
+
+# $1 起始下标 $2 结束下标（0 起）$3 描述 $4 最小间隔秒 $5 最大间隔秒
+check_gap() {
+    if LOG="$LOG" python3 - "$1" "$2" "$4" "$5" <<'PY'
+import json, os, sys
+a, b = int(sys.argv[1]), int(sys.argv[2])
+lo, hi = float(sys.argv[3]), float(sys.argv[4])
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+u = [e for e in es if e["path"].endswith("/getupdates")]
+if len(u) <= max(a, b):
+    sys.exit(1)
+gap = u[b]["ts"] - u[a]["ts"]
+sys.exit(0 if lo <= gap <= hi else 1)
+PY
+    then
+        ok "$3"
+    else
+        bad "$3"
+    fi
+}
+
+assert_derr_no_err() {
+    if grep -qE '警告|错误' "$WORK/derr"; then
+        bad "$1（stderr 有错误：$(tr '\n' ' ' <"$WORK/derr")）"
+    else
+        ok "$1"
+    fi
+}
+
+assert_derr_has() {
+    if grep -qF -- "$1" "$WORK/derr"; then ok "$2"; else bad "$2"; fi
+}
+
+assert_dout_has() {
+    if grep -qF -- "$1" "$WORK/dout"; then ok "$2"; else bad "$2"; fi
+}
+
+assert_daemon_alive() {
+    if [ -n "$DAEMON_PID" ] && kill -0 "$DAEMON_PID" 2>/dev/null; then
+        ok "$1"
+    else
+        bad "$1（daemon 已退出）"
+    fi
 }
 
 echo "== 1. login：取码、落盘、baseurl 采用 =="
@@ -354,6 +440,159 @@ if grep -qF "$INSTALL_TMP/wxpush" "$WORK/install.out"; then
 else
     bad "未打印实际安装路径"
 fi
+
+echo "== 12a. daemon：连续成功空响应之间无 sleep =="
+SCRIPT_A="$WORK/script_a.json"
+cat >"$SCRIPT_A" <<'EOF'
+[
+  {"json": {"ret": 0, "get_updates_buf": "buf-a", "msgs": []}},
+  {"delay_ms": 3000, "json": {"ret": 0, "msgs": []}}
+]
+EOF
+start_mock script ok confirmed "$SCRIPT_A"
+export WXPUSH_CONF_DIR="$WORK/c12a"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-token-1 wxid_user_1
+start_daemon --poll-timeout 5
+check_updates "连续发出两次空响应请求" 2 100
+stop_daemon
+check_gap 0 1 "两次空响应请求间隔 < 0.5s（无 sleep）" 0 0.5
+assert_derr_no_err "空响应不打印警告"
+stop_mock
+
+echo "== 12b. daemon：客户端超时视为空响应，立即继续且不报错 =="
+SCRIPT_B="$WORK/script_b.json"
+cat >"$SCRIPT_B" <<'EOF'
+[
+  {"delay_ms": 2000, "json": {"ret": 0, "msgs": []}},
+  {"json": {"ret": 0, "get_updates_buf": "buf-b", "msgs": []}},
+  {"delay_ms": 3000, "json": {"ret": 0, "msgs": []}}
+]
+EOF
+start_mock script ok confirmed "$SCRIPT_B"
+export WXPUSH_CONF_DIR="$WORK/c12b"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-token-1 wxid_user_1
+start_daemon --poll-timeout 1
+check_updates "超时后立即发下一请求并继续" 3 120
+assert_daemon_alive "超时后 daemon 仍在运行"
+stop_daemon
+check_gap 0 1 "第 1 次约 1s 后超时重发" 0.75 2.5
+check_gap 1 2 "正常响应后立即继续" 0 0.5
+assert_derr_no_err "客户端超时不打印警告/错误"
+stop_mock
+
+echo "== 12c. daemon：响应 longpolling_timeout_ms 更新下一轮超时 =="
+SCRIPT_C="$WORK/script_c.json"
+cat >"$SCRIPT_C" <<'EOF'
+[
+  {"json": {"ret": 0, "msgs": [], "longpolling_timeout_ms": 1000}},
+  {"delay_ms": 3000, "json": {"ret": 0, "msgs": []}},
+  {"delay_ms": 3000, "json": {"ret": 0, "msgs": []}}
+]
+EOF
+start_mock script ok confirmed "$SCRIPT_C"
+export WXPUSH_CONF_DIR="$WORK/c12c"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-token-1 wxid_user_1
+start_daemon --poll-timeout 10
+check_updates "按 1000ms 超时后发下一请求" 3 120
+stop_daemon
+check_gap 1 2 "下一轮使用服务端返回的 1000ms 超时" 0.7 2.5
+assert_derr_no_err "更新超时后仍无警告"
+stop_mock
+
+echo "== 12d. daemon：错误重试 2 次后第 3 次退避，之后恢复 =="
+SCRIPT_D="$WORK/script_d.json"
+cat >"$SCRIPT_D" <<'EOF'
+[
+  {"json": {"ret": -5, "errmsg": "mock fail 1"}},
+  {"json": {"ret": -5, "errmsg": "mock fail 2"}},
+  {"json": {"ret": -5, "errmsg": "mock fail 3"}},
+  {"json": {"ret": 0, "get_updates_buf": "buf-ok", "msgs": []}},
+  {"delay_ms": 3000, "json": {"ret": 0, "msgs": []}}
+]
+EOF
+start_mock script ok confirmed "$SCRIPT_D"
+export WXPUSH_CONF_DIR="$WORK/c12d"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-token-1 wxid_user_1
+export WXPUSH_RETRY_MS=200 WXPUSH_BACKOFF_MS=800
+start_daemon --poll-timeout 5
+unset WXPUSH_RETRY_MS WXPUSH_BACKOFF_MS
+check_updates "错误后重试并在第 4 次成功" 5 150
+assert_daemon_alive "多次失败后 daemon 未退出"
+stop_daemon
+check_gap 0 1 "第 1 次失败后约 200ms 重试" 0.15 1.0
+check_gap 1 2 "第 2 次失败后约 200ms 重试" 0.15 1.0
+check_gap 2 3 "第 3 次失败后约 800ms 退避" 0.65 2.5
+check_gap 3 4 "成功后立即继续且计数清零" 0 0.5
+assert_derr_has "mock fail 1" "失败时打印警告到 stderr"
+stop_mock
+
+echo "== 12e. daemon：ret=-14 提示重新登录并退出非 0 =="
+SCRIPT_E="$WORK/script_e.json"
+cat >"$SCRIPT_E" <<'EOF'
+[
+  {"json": {"ret": -14, "errmsg": "session timeout"}}
+]
+EOF
+start_mock script ok confirmed "$SCRIPT_E"
+export WXPUSH_CONF_DIR="$WORK/c12e"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-token-1 wxid_user_1
+run daemon --poll-timeout 1
+assert_rc_nonzero "-14 时 daemon 退出码非 0"
+assert_err_has "重新" "-14 时提示重新登录"
+assert_err_has "wxpush login" "-14 时提示重新运行 login"
+check_log "-14 时只请求一次 getupdates" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+u = [e for e in es if e["path"].endswith("/getupdates")]
+sys.exit(0 if len(u) == 1 else 1)
+'
+stop_mock
+
+echo "== 12f. daemon：收到消息后写入 context_token =="
+SCRIPT_F="$WORK/script_f.json"
+cat >"$SCRIPT_F" <<'EOF'
+[
+  {"json": {"ret": 0, "get_updates_buf": "buf-f", "msgs": [
+    {"message_type": 2, "from_user_id": "wxid_bot_self",
+     "context_token": "ctx-echo", "item_list": []},
+    {"message_type": 1, "from_user_id": "wxid_user_1",
+     "context_token": "ctx-token-1",
+     "item_list": [{"type": 1, "text_item": {"text": "hi"}}]}
+  ]}},
+  {"delay_ms": 3000, "json": {"ret": 0, "msgs": []}}
+]
+EOF
+start_mock script ok confirmed "$SCRIPT_F"
+export WXPUSH_CONF_DIR="$WORK/c12f"
+write_conf "$WXPUSH_CONF_DIR" seed-token "" ""
+start_daemon --poll-timeout 5
+check_updates "收到消息后继续下一次轮询" 2 100
+stop_daemon
+assert_conf "ilink.context_token=ctx-token-1" "daemon 写入 context_token"
+assert_conf "ilink.to_user_id=wxid_user_1" "daemon 写入 from_user_id"
+assert_conf "ilink.get_updates_buf=buf-f" "daemon 写入轮询游标"
+assert_dout_has "已刷新 context_token" "daemon 打印已刷新提示"
+stop_mock
+
+echo "== 12g. daemon：WXPUSH_POLL_TIMEOUT_MS 覆盖默认超时 =="
+SCRIPT_G="$WORK/script_g.json"
+cat >"$SCRIPT_G" <<'EOF'
+[
+  {"delay_ms": 2000, "json": {"ret": 0, "msgs": []}},
+  {"delay_ms": 3000, "json": {"ret": 0, "msgs": []}}
+]
+EOF
+start_mock script ok confirmed "$SCRIPT_G"
+export WXPUSH_CONF_DIR="$WORK/c12g"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-token-1 wxid_user_1
+export WXPUSH_POLL_TIMEOUT_MS=1000
+start_daemon
+unset WXPUSH_POLL_TIMEOUT_MS
+check_updates "环境变量超时后发出下一请求" 2 100
+stop_daemon
+check_gap 0 1 "通过环境变量设置约 1s 超时" 0.75 2.5
+assert_derr_no_err "环境变量超时不打印警告"
+stop_mock
 
 echo
 echo "通过 ${PASS}，失败 ${FAIL}"

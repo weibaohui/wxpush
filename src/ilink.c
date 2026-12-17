@@ -12,7 +12,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include "http.h"
 #include "third_party/yyjson/yyjson.h"
@@ -56,8 +55,7 @@ static void headers_init(HdrSet *h, const WxConf *c, int auth)
     h->list[n++] = h->app;
     h->list[n++] = h->ver;
     if (auth) {
-        char u32[16];
-        char b64[32];
+        char u32[16], b64[32];
         snprintf(h->ct, sizeof(h->ct), "%s", "Content-Type: application/json");
         snprintf(u32, sizeof(u32), "%u", wx_rand_u32());
         wx_b64_encode((const unsigned char *)u32, strlen(u32), b64);
@@ -94,22 +92,35 @@ static const char *jstr(yyjson_val *obj, const char *key)
  * 成功返回 0，doc 由调用方 yyjson_doc_free。
  */
 static int api_call(const WxConf *c, const char *base, const char *method,
-                    const char *endpoint, const char *body, long timeout,
-                    yyjson_doc **doc, char *err, size_t errlen)
+                    const char *endpoint, const char *body, long timeout_ms,
+                    yyjson_doc **doc, int *timed_out, char *err, size_t errlen)
 {
     char url[2048];
     WxHttpResp resp;
     HdrSet h;
     int rc;
 
+    if (timed_out != NULL) {
+        *timed_out = 0;
+    }
     headers_init(&h, c, strcmp(method, "POST") == 0);
     url_join(url, sizeof(url), base, endpoint);
     if (strcmp(method, "POST") == 0) {
-        rc = wx_http_post_json(url, h.list, body, timeout, &resp);
+        rc = wx_http_post_json(url, h.list, body, timeout_ms, &resp);
     } else {
-        rc = wx_http_get(url, h.list, timeout, &resp);
+        rc = wx_http_get(url, h.list, timeout_ms, &resp);
     }
-    if (rc != 0 || wx_http_check(&resp, err, errlen) != 0) {
+    if (rc != 0) {
+        if (resp.timed_out) {
+            if (timed_out != NULL) *timed_out = 1;
+            snprintf(err, errlen, "请求超时");
+        } else {
+            wx_http_check(&resp, err, errlen);
+        }
+        wx_http_resp_free(&resp);
+        return -1;
+    }
+    if (wx_http_check(&resp, err, errlen) != 0) {
         wx_http_resp_free(&resp);
         return -1;
     }
@@ -125,18 +136,19 @@ static int api_call(const WxConf *c, const char *base, const char *method,
 }
 
 int wx_ilink_get_json(const WxConf *c, const char *base, const char *endpoint,
-                      long timeout, yyjson_doc **doc, char *err,
+                      long timeout_ms, yyjson_doc **doc, char *err,
                       size_t errlen)
 {
-    return api_call(c, base, "GET", endpoint, NULL, timeout, doc, err, errlen);
+    return api_call(c, base, "GET", endpoint, NULL, timeout_ms, doc, NULL, err,
+                    errlen);
 }
 
 int wx_ilink_post_json(const WxConf *c, const char *endpoint, const char *body,
-                       long timeout, yyjson_doc **doc, char *err,
+                       long timeout_ms, yyjson_doc **doc, char *err,
                        size_t errlen)
 {
-    return api_call(c, c->base_url, "POST", endpoint, body, timeout, doc, err,
-                    errlen);
+    return api_call(c, c->base_url, "POST", endpoint, body, timeout_ms, doc,
+                    NULL, err, errlen);
 }
 
 /* 读取响应里的 ret 字段，缺省视为 0 */
@@ -165,8 +177,7 @@ static int take_message(WxConf *c, yyjson_val *root)
     n = yyjson_arr_size(msgs);
     for (idx = n; idx > 0; idx--) {
         yyjson_val *m = yyjson_arr_get(msgs, idx - 1);
-        const char *from;
-        const char *ctx;
+        const char *from, *ctx;
         yyjson_val *type;
 
         if (!yyjson_is_obj(m)) {
@@ -189,9 +200,23 @@ static int take_message(WxConf *c, yyjson_val *root)
     return 0;
 }
 
+/* 读取响应里的 longpolling_timeout_ms；缺省或非正数返回 0 */
+static long json_longpoll_timeout_ms(yyjson_val *root)
+{
+    yyjson_val *v = yyjson_obj_get(root, "longpolling_timeout_ms");
+
+    if (v != NULL && yyjson_is_int(v)) {
+        long long ms = (long long)yyjson_get_int(v);
+        if (ms > 0) {
+            return (long)ms;
+        }
+    }
+    return 0;
+}
+
 /* 拉一次 getupdates */
-int wx_ilink_poll(WxConf *c, int timeout_s, int *got, char *err,
-                  size_t errlen)
+int wx_ilink_poll(WxConf *c, long timeout_ms, int *got, long *next_poll_ms,
+                  char *err, size_t errlen)
 {
     const char *ver = c->channel_version[0] != '\0' ? c->channel_version
                                                     : WXPUSH_CHANNEL_VERSION;
@@ -203,7 +228,11 @@ int wx_ilink_poll(WxConf *c, int timeout_s, int *got, char *err,
     const char *buf;
     int ret;
     int found;
+    int timed_out = 0;
 
+    if (next_poll_ms != NULL) {
+        *next_poll_ms = 0;
+    }
     yyjson_mut_doc_set_root(md, root);
     yyjson_mut_obj_add_str(md, root, "get_updates_buf", c->get_updates_buf);
     yyjson_mut_obj_add_val(md, root, "base_info", base_info);
@@ -217,12 +246,15 @@ int wx_ilink_poll(WxConf *c, int timeout_s, int *got, char *err,
 
     *got = 0;
     if (api_call(c, c->base_url, "POST", "ilink/bot/getupdates", body,
-                 timeout_s, &doc, err, errlen) != 0) {
+                 timeout_ms, &doc, &timed_out, err, errlen) != 0) {
         free(body);
-        return WX_ILINK_ERR;
+        return timed_out ? WX_ILINK_TIMEOUT : WX_ILINK_ERR;
     }
     free(body);
 
+    if (next_poll_ms != NULL) {
+        *next_poll_ms = json_longpoll_timeout_ms(yyjson_doc_get_root(doc));
+    }
     ret = json_ret(doc);
     if (ret == -14) {
         snprintf(err, errlen, "bot_token 已失效（ret=-14）");
@@ -251,38 +283,17 @@ int wx_ilink_poll(WxConf *c, int timeout_s, int *got, char *err,
     return WX_ILINK_NO_MSG;
 }
 
-int wx_ilink_bind(WxConf *c, int timeout_s, int *got, char *err,
+int wx_ilink_bind(WxConf *c, long timeout_ms, int *got, char *err,
                   size_t errlen)
 {
-    int rc = wx_ilink_poll(c, timeout_s, got, err, errlen);
+    int rc = wx_ilink_poll(c, timeout_ms, got, NULL, err, errlen);
 
+    if (rc == WX_ILINK_TIMEOUT) {
+        snprintf(err, errlen, "请求超时");
+        return WX_ILINK_ERR;
+    }
     if (rc == WX_ILINK_OK && !*got) {
         return WX_ILINK_NO_MSG;
     }
     return rc;
-}
-
-/* 常驻长轮询，刷新 context_token；token 失效时不重试 */
-int wx_ilink_daemon(WxConf *c, int interval_s)
-{
-    printf("wxpush daemon 已启动，持续监听消息（Ctrl-C 退出）…\n");
-    for (;;) {
-        char err[512] = "";
-        int got = 0;
-        int rc = wx_ilink_poll(c, 40, &got, err, sizeof(err));
-
-        if (rc == WX_ILINK_TOKEN_EXPIRED) {
-            fprintf(stderr, "错误：%s，请重新运行 wxpush login\n", err);
-            return WX_ILINK_TOKEN_EXPIRED;
-        }
-        if (rc == WX_ILINK_ERR) {
-            fprintf(stderr, "警告：%s\n", err);
-            sleep((unsigned int)(interval_s > 0 ? interval_s : 5));
-            continue;
-        }
-        if (got) {
-            printf("已刷新 context_token（用户 %s）\n", c->to_user_id);
-            fflush(stdout);
-        }
-    }
 }

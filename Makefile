@@ -12,6 +12,7 @@ SRC = \
 	src/conf.c \
 	src/http.c \
 	src/ilink.c \
+	src/daemon.c \
 	src/login.c \
 	src/send.c \
 	src/qr.c \

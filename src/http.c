@@ -96,7 +96,7 @@ static struct curl_slist *make_headers(const char *const *headers)
  */
 static int do_request(const char *method, const char *url,
                       const char *const *headers, const char *body,
-                      long timeout_s, WxHttpResp *out)
+                      long timeout_ms, WxHttpResp *out)
 {
     static int curl_inited = 0;
     CURL *curl;
@@ -127,7 +127,7 @@ static int do_request(const char *method, const char *url,
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout_s);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeout_ms);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buf);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "wxpush/1.0");
@@ -147,10 +147,11 @@ static int do_request(const char *method, const char *url,
     rc = curl_easy_perform(curl);
     if (rc != CURLE_OK) {
         set_err(out, curl_easy_strerror(rc));
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &out->status);
-    } else {
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &out->status);
+        if (rc == CURLE_OPERATION_TIMEDOUT) {
+            out->timed_out = 1;
+        }
     }
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &out->status);
 
     curl_slist_free_all(list);
     curl_easy_cleanup(curl);
@@ -160,14 +161,14 @@ static int do_request(const char *method, const char *url,
     return rc == CURLE_OK ? 0 : -1;
 }
 
-int wx_http_get(const char *url, const char *const *headers, long timeout_s,
+int wx_http_get(const char *url, const char *const *headers, long timeout_ms,
                 WxHttpResp *out)
 {
-    return do_request("GET", url, headers, NULL, timeout_s, out);
+    return do_request("GET", url, headers, NULL, timeout_ms, out);
 }
 
 int wx_http_post_json(const char *url, const char *const *headers,
-                      const char *body, long timeout_s, WxHttpResp *out)
+                      const char *body, long timeout_ms, WxHttpResp *out)
 {
-    return do_request("POST", url, headers, body, timeout_s, out);
+    return do_request("POST", url, headers, body, timeout_ms, out);
 }

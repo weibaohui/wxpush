@@ -25,7 +25,9 @@ static void usage(FILE *out)
             "  wxpush send [选项] [内容]     发送提醒；内容可来自参数或 stdin\n"
             "  wxpush send -t \"标题\" \"内容\" 带一行标题发送\n"
             "  wxpush status                 查看登录与配置状态\n"
-            "  wxpush daemon [--interval 30] 常驻长轮询，持续刷新 context_token\n"
+            "  wxpush daemon [--poll-timeout 35]\n"
+            "                                常驻长轮询，持续刷新 context_token；\n"
+            "                                --poll-timeout 为客户端长轮询超时秒数\n"
             "  wxpush qr \"文本\"              在终端预览二维码（调试用）\n"
             "  wxpush help                   显示本帮助\n\n"
             "示例：\n"
@@ -203,16 +205,19 @@ static int cmd_status(void)
 
 static int cmd_daemon(int argc, char **argv)
 {
-    int interval = 30;
+    long poll_ms = 0; /* 0 表示使用环境变量或默认 35 秒 */
     WxConf c;
     int i;
 
     for (i = 0; i < argc; i++) {
-        if (strcmp(argv[i], "--interval") == 0 && i + 1 < argc) {
-            interval = atoi(argv[++i]);
-            if (interval <= 0) {
-                interval = 30;
+        if (strcmp(argv[i], "--poll-timeout") == 0 && i + 1 < argc) {
+            char *end = NULL;
+            long sec = strtol(argv[++i], &end, 10);
+            if (end == argv[i] || *end != '\0' || sec <= 0 || sec > 86400) {
+                fprintf(stderr, "无效的 --poll-timeout：%s\n", argv[i]);
+                return EXIT_ERR;
             }
+            poll_ms = sec * 1000L;
         } else {
             fprintf(stderr, "未知参数：%s\n", argv[i]);
             return EXIT_ERR;
@@ -221,7 +226,7 @@ static int cmd_daemon(int argc, char **argv)
     if (wx_conf_load(&c) != 0 || !require_login(&c)) {
         return EXIT_ERR;
     }
-    return wx_ilink_daemon(&c, interval) == WX_ILINK_OK ? 0 : EXIT_ERR;
+    return wx_ilink_daemon(&c, poll_ms) == WX_ILINK_OK ? 0 : EXIT_ERR;
 }
 
 int main(int argc, char **argv)

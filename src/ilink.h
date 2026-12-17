@@ -11,6 +11,7 @@ struct yyjson_doc;
 /* 返回值约定 */
 #define WX_ILINK_OK 0
 #define WX_ILINK_NO_MSG 1      /* getupdates 没有可用的用户消息 */
+#define WX_ILINK_TIMEOUT 2     /* 客户端长轮询超时（视为空响应） */
 #define WX_ILINK_ERR (-1)      /* 网络 / 协议错误 */
 #define WX_ILINK_TOKEN_EXPIRED (-2) /* ret == -14，需要重新登录 */
 
@@ -28,10 +29,10 @@ int wx_ilink_login(WxConf *c, const char *png_path);
 
 /*
  * 向指定 base 发起一次 GET 并解析 JSON（供登录流程使用）。
- * 成功返回 0，*doc 由调用方 yyjson_doc_free。
+ * timeout_ms 为请求超时（毫秒）。成功返回 0，*doc 由调用方 yyjson_doc_free。
  */
 int wx_ilink_get_json(const WxConf *c, const char *base, const char *endpoint,
-                      long timeout, struct yyjson_doc **doc, char *err,
+                      long timeout_ms, struct yyjson_doc **doc, char *err,
                       size_t errlen);
 
 /*
@@ -39,21 +40,24 @@ int wx_ilink_get_json(const WxConf *c, const char *base, const char *endpoint,
  * 约定同 wx_ilink_get_json。
  */
 int wx_ilink_post_json(const WxConf *c, const char *endpoint, const char *body,
-                       long timeout, struct yyjson_doc **doc, char *err,
+                       long timeout_ms, struct yyjson_doc **doc, char *err,
                        size_t errlen);
 
 /*
  * 拉一次 getupdates，保存 context_token / to_user_id / 游标。
+ * timeout_ms 为本次长轮询超时（毫秒）；next_poll_ms 非空时写入服务端返回的
+ * longpolling_timeout_ms（>0 才写入，否则置 0）。
  * got 置 1 表示拿到了可用消息。
- * 返回 WX_ILINK_OK / WX_ILINK_NO_MSG / WX_ILINK_TOKEN_EXPIRED / WX_ILINK_ERR。
+ * 返回 WX_ILINK_OK / WX_ILINK_NO_MSG / WX_ILINK_TIMEOUT /
+ *      WX_ILINK_TOKEN_EXPIRED / WX_ILINK_ERR。
  */
-int wx_ilink_poll(WxConf *c, int timeout_s, int *got, char *err,
-                  size_t errlen);
+int wx_ilink_poll(WxConf *c, long timeout_ms, int *got, long *next_poll_ms,
+                  char *err, size_t errlen);
 
 /*
  * bind 与 poll 相同，只是错误文案更贴近首次绑定场景。
  */
-int wx_ilink_bind(WxConf *c, int timeout_s, int *got, char *err,
+int wx_ilink_bind(WxConf *c, long timeout_ms, int *got, char *err,
                   size_t errlen);
 
 /*
@@ -64,8 +68,9 @@ int wx_ilink_send(WxConf *c, const char *text, char *err, size_t errlen);
 
 /*
  * 常驻长轮询，持续刷新 context_token。
+ * poll_timeout_ms <= 0 时使用环境变量 WXPUSH_POLL_TIMEOUT_MS 或默认 35 秒。
  * 返回 WX_ILINK_OK（收到信号退出）或 WX_ILINK_TOKEN_EXPIRED。
  */
-int wx_ilink_daemon(WxConf *c, int interval_s);
+int wx_ilink_daemon(WxConf *c, long poll_timeout_ms);
 
 #endif /* WXPUSH_ILINK_H */

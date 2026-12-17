@@ -71,7 +71,8 @@ static void poll_status(const WxConf *c, const char *base, const char *key_enc,
     }
     snprintf(endpoint, sizeof(endpoint), "ilink/bot/get_qrcode_status?qrcode=%s",
              key_enc);
-    if (wx_ilink_get_json(c, base, endpoint, 40, &doc, err, sizeof(err)) != 0) {
+    if (wx_ilink_get_json(c, base, endpoint, 40000, &doc, err,
+                          sizeof(err)) != 0) {
         return; /* 网关抖动按“等待”处理 */
     }
     root = yyjson_doc_get_root(doc);
@@ -101,8 +102,8 @@ int wx_ilink_login(WxConf *c, const char *png_path)
     snprintf(base, sizeof(base), "%s",
              (env != NULL && env[0] != '\0') ? env : DEFAULT_BASE);
     printf("正在获取登录二维码…\n");
-    if (wx_ilink_get_json(c, base, "ilink/bot/get_bot_qrcode?bot_type=3", 20,
-                          &doc, err, sizeof(err)) != 0) {
+    if (wx_ilink_get_json(c, base, "ilink/bot/get_bot_qrcode?bot_type=3",
+                          20000, &doc, err, sizeof(err)) != 0) {
         fprintf(stderr, "错误：获取二维码失败：%s\n", err);
         return WX_ILINK_ERR;
     }

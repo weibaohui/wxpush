@@ -9,6 +9,7 @@ typedef struct {
     char *body;       /* 响应正文（可能为 NULL），以 '\0' 结尾 */
     size_t body_len;  /* 正文实际长度 */
     char err[256];    /* 传输层错误描述（非空表示 curl 失败） */
+    int timed_out;    /* 1 表示传输因客户端超时被中止 */
 } WxHttpResp;
 
 /* 释放 body */
@@ -22,9 +23,9 @@ int wx_http_check(const WxHttpResp *r, char *err, size_t errlen);
 
 /*
  * 发起 GET 请求。headers 是以 NULL 结尾的 "Name: value" 数组，可为 NULL。
- * timeout_s 为整个请求的超时（秒）。传输成功返回 0（即便 HTTP 4xx/5xx）。
+ * timeout_ms 为整个请求的超时（毫秒）。传输成功返回 0（即便 HTTP 4xx/5xx）。
  */
-int wx_http_get(const char *url, const char *const *headers, long timeout_s,
+int wx_http_get(const char *url, const char *const *headers, long timeout_ms,
                 WxHttpResp *out);
 
 /*
@@ -32,6 +33,6 @@ int wx_http_get(const char *url, const char *const *headers, long timeout_s,
  * 返回约定同 wx_http_get。
  */
 int wx_http_post_json(const char *url, const char *const *headers,
-                      const char *body, long timeout_s, WxHttpResp *out);
+                      const char *body, long timeout_ms, WxHttpResp *out);
 
 #endif /* WXPUSH_HTTP_H */

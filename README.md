@@ -50,17 +50,30 @@ iLink 协议不允许 bot 凭空主动推送：每条下行消息都必须携带
 发一条消息，并阻塞等待最多 40 秒来获取凭据。
 
 `wxpush daemon` 是可选功能：它是一个常驻长轮询，只接收消息并刷新
-`context_token`，本身不发送任何消息。
+`context_token`，本身不发送任何消息。行为与官方 Node SDK
+（`@tencent-weixin/openclaw-weixin` 2.4.10）的连续长轮询一致：
+
+- 客户端长轮询超时默认 35 秒，可用 `--poll-timeout <秒>` 或环境变量
+  `WXPUSH_POLL_TIMEOUT_MS`（毫秒）覆盖；
+- 响应里若带 `longpolling_timeout_ms > 0`，下一轮立即改用该值作为超时；
+- 客户端等待超时视为正常空响应：不打印错误、不等待，马上发起下一轮；
+- 有消息或空响应后立即继续，无额外等待，并清零连续失败计数；
+- 网络 / HTTP / 业务错误（`ret != 0` 且非 `-14`）：连续第 1~2 次失败等
+  2 秒重试，第 3 次失败等 30 秒退避并清零计数；
+- `ret == -14`（`bot_token` 失效）打印提示重新运行 `wxpush login` 并以
+  非 0 退出码结束。
 
 ## 命令
 
 ```
-wxpush login [--png <path>]   终端二维码登录；--png 额外导出图片（macOS）
-wxpush bind                   等待用户消息，抓取 context_token 与 wxid
-wxpush send [选项] [内容]     发送；无参数时从 stdin 读取
-wxpush send -t "标题" "内容" 标题与正文以换行分隔
-wxpush status                 登录状态、接口地址、配置路径
-wxpush daemon [--interval 30] 常驻长轮询，只刷新 context_token（不发送消息）
+wxpush login [--png <path>]      终端二维码登录；--png 额外导出图片（macOS）
+wxpush bind                      等待用户消息，抓取 context_token 与 wxid
+wxpush send [选项] [内容]        发送；无参数时从 stdin 读取
+wxpush send -t "标题" "内容"     标题与正文以换行分隔
+wxpush status                    登录状态、接口地址、配置路径
+wxpush daemon [--poll-timeout 35]
+                                 常驻长轮询，只刷新 context_token（不发送消息）；
+                                 --poll-timeout 为客户端长轮询超时秒数，默认 35
 wxpush help
 ```
 
@@ -116,8 +129,8 @@ launchctl load ~/Library/LaunchAgents/com.example.wxpush.plist
 <array>
   <string>/usr/local/bin/wxpush</string>
   <string>daemon</string>
-  <string>--interval</string>
-  <string>30</string>
+  <string>--poll-timeout</string>
+  <string>35</string>
 </array>
 <key>RunAtLoad</key><true/>
 <key>KeepAlive</key><true/>
@@ -145,6 +158,10 @@ launchctl load ~/Library/LaunchAgents/com.example.wxpush.daemon.plist
 
 - `WXPUSH_CONF_DIR`：覆盖配置目录（自测用）
 - `WXPUSH_ILINK_BASE`：覆盖接口地址（切换网关或联调 mock）
+- `WXPUSH_POLL_TIMEOUT_MS`：daemon 初始长轮询超时（毫秒，默认 35000；
+  `--poll-timeout` 优先）
+- `WXPUSH_RETRY_MS` / `WXPUSH_BACKOFF_MS`：daemon 失败重试 / 退避等待毫秒数
+  （默认 2000 / 30000，主要用于自测）
 
 ## 退出码
 
@@ -194,21 +211,24 @@ make clean
 `context_token`/`from_user_id`/游标提取；sendmessage 逐字段校验；发送前不发
 `getupdates`；首次发送失败后刷新并重发成功；连续失败透出 `ret`/`errmsg`；
 请求头与 `X-WECHAT-UIN`；`ret=-14` 不刷新、不重试；无会话凭据提示；管道输入；
-未登录；4000 字节拆分；二维码字符与行宽。真实扫码不参与自动化测试。
+未登录；4000 字节拆分；二维码字符与行宽；daemon 的连续空响应无等待、客户端
+超时立即重发且无警告、`longpolling_timeout_ms` 更新超时、失败重试与退避、
+`-14` 退出、收到消息后写入 `context_token`。真实扫码不参与自动化测试。
 
 ## 代码结构
 
 ```
 src/main.c            CLI 解析与命令分发
 src/conf.c conf.h     配置读写（0600、原子替换）
-src/http.c http.h     libcurl 封装，错误透出 HTTP code + body 前 200 字节
-src/ilink.c ilink.h   协议请求层、getupdates、sendmessage、daemon
+src/http.c http.h     libcurl 封装（毫秒超时、超时标志），错误透出 HTTP code + body 前 200 字节
+src/ilink.c ilink.h   协议请求层、getupdates、sendmessage
+src/daemon.c          daemon 连续长轮询循环（超时、longpolling_timeout_ms、重试/退避）
 src/login.c           扫码登录流程（拆分自 ilink.c，保持单文件 <300 行）
 src/send.c send.h     sendmessage 报文构造、发送与失败刷新重试、4000 字节切分
 src/qr.c qr.h         ANSI 半块字符二维码；macOS 下 ImageIO 导出 PNG
 src/util.c util.h     base64、随机数、时间戳、UTF-8 切分、URL 编码
 src/third_party/yyjson/     JSON（MIT）
 src/third_party/qrcodegen/  QR 编码（Nayuki, MIT）
-tests/mock_ilink.py         标准库 mock 服务器
+tests/mock_ilink.py         标准库 mock 服务器（含脚本化长轮询）
 tests/selftest.sh           端到端自测
 ```

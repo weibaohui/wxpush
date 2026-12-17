@@ -1,0 +1,184 @@
+/*
+ * main.c —— wxpush 命令行入口：参数解析与命令分发。
+ * 具体协议细节在 ilink.c / login.c / send.c 中实现。
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "conf.h"
+#include "ilink.h"
+#include "qr.h"
+#include "send.h"
+#include "util.h"
+
+#define EXIT_ERR 1
+
+static void usage(FILE *out)
+{
+    fprintf(out,
+            "wxpush —— 把提醒文字推送到个人微信（iLink / ClawBot）\n\n"
+            "用法：\n"
+            "  wxpush login [--png <path>]   扫码登录，保存 bot_token\n"
+            "  wxpush bind                   等待你给 ClawBot 发消息，抓取会话凭据\n"
+            "  wxpush send [选项] [内容]     发送提醒；内容可来自参数或 stdin\n"
+            "  wxpush send -t \"标题\" \"内容\" 带一行标题发送\n"
+            "  wxpush status                 查看登录与配置状态\n"
+            "  wxpush daemon [--interval 30] 常驻长轮询，持续刷新 context_token\n"
+            "  wxpush qr \"文本\"              在终端预览二维码（调试用）\n"
+            "  wxpush help                   显示本帮助\n\n"
+            "示例：\n"
+            "  wxpush login\n"
+            "  echo \"该喝水了\" | wxpush send\n"
+            "  wxpush send -t \"提醒\" \"18:30 开会\"\n");
+}
+
+/* 检查登录态，未登录时打印统一提示 */
+static int require_login(const WxConf *c)
+{
+    if (c->bot_token[0] == '\0') {
+        fprintf(stderr, "还没登录，请先运行 wxpush login\n");
+        return 0;
+    }
+    return 1;
+}
+
+static int cmd_login(int argc, char **argv)
+{
+    const char *png = NULL;
+    WxConf c;
+    int i;
+
+    for (i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--png") == 0 && i + 1 < argc) {
+            png = argv[++i];
+        } else {
+            fprintf(stderr, "未知参数：%s\n", argv[i]);
+            return EXIT_ERR;
+        }
+    }
+    if (wx_conf_load(&c) != 0) {
+        fprintf(stderr, "错误：无法定位配置目录\n");
+        return EXIT_ERR;
+    }
+    return wx_ilink_login(&c, png) == WX_ILINK_OK ? 0 : EXIT_ERR;
+}
+
+static int cmd_bind(void)
+{
+    WxConf c;
+    char err[512] = "";
+    int got = 0;
+    int rc;
+
+    if (wx_conf_load(&c) != 0 || !require_login(&c)) {
+        return EXIT_ERR;
+    }
+    printf("请在微信里给 ClawBot 发任意一条消息，正在等待（最多 40 秒）…\n");
+    fflush(stdout);
+    rc = wx_ilink_bind(&c, 40, &got, err, sizeof(err));
+    if (rc == WX_ILINK_TOKEN_EXPIRED) {
+        fprintf(stderr, "bot_token 已失效，请重新运行 wxpush login\n");
+        return EXIT_ERR;
+    }
+    if (rc == WX_ILINK_ERR) {
+        fprintf(stderr, "绑定失败：%s\n", err);
+        return EXIT_ERR;
+    }
+    if (rc != WX_ILINK_OK || !got) {
+        fprintf(stderr, "没有收到消息，请确认已给 ClawBot 发送消息后重试\n");
+        return EXIT_ERR;
+    }
+    printf("绑定成功：wxid=%s\n", c.to_user_id);
+    return 0;
+}
+
+static int cmd_status(void)
+{
+    WxConf c;
+
+    if (wx_conf_load(&c) != 0) {
+        fprintf(stderr, "错误：无法定位配置目录\n");
+        return EXIT_ERR;
+    }
+    printf("配置文件：%s\n", c.path);
+    printf("登录状态：%s\n", c.bot_token[0] != '\0' ? "已登录" : "未登录");
+    printf("接口地址：%s\n", c.base_url);
+    printf("协议版本：%s\n", c.channel_version[0] != '\0' ? c.channel_version
+                                                         : WXPUSH_CHANNEL_VERSION);
+    printf("用户 wxid：%s\n", c.to_user_id[0] != '\0' ? c.to_user_id : "（未绑定）");
+    if (c.context_token[0] != '\0') {
+        printf("会话凭据：已获取（%lld 秒前刷新）\n",
+               (wx_now_ms() - c.context_token_at) / 1000);
+    } else {
+        printf("会话凭据：未获取（请先给 ClawBot 发一条消息）\n");
+    }
+    printf("轮询游标：%s\n", c.get_updates_buf[0] != '\0' ? "已保存" : "空");
+    return 0;
+}
+
+static int cmd_daemon(int argc, char **argv)
+{
+    int interval = 30;
+    WxConf c;
+    int i;
+
+    for (i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--interval") == 0 && i + 1 < argc) {
+            interval = atoi(argv[++i]);
+            if (interval <= 0) {
+                interval = 30;
+            }
+        } else {
+            fprintf(stderr, "未知参数：%s\n", argv[i]);
+            return EXIT_ERR;
+        }
+    }
+    if (wx_conf_load(&c) != 0 || !require_login(&c)) {
+        return EXIT_ERR;
+    }
+    return wx_ilink_daemon(&c, interval) == WX_ILINK_OK ? 0 : EXIT_ERR;
+}
+
+int main(int argc, char **argv)
+{
+    const char *cmd;
+
+    if (argc < 2) {
+        usage(stderr);
+        return EXIT_ERR;
+    }
+    cmd = argv[1];
+
+    if (strcmp(cmd, "help") == 0 || strcmp(cmd, "-h") == 0 ||
+        strcmp(cmd, "--help") == 0) {
+        usage(stdout);
+        return 0;
+    }
+    if (strcmp(cmd, "login") == 0) {
+        return cmd_login(argc - 2, argv + 2);
+    }
+    if (strcmp(cmd, "bind") == 0) {
+        return cmd_bind();
+    }
+    if (strcmp(cmd, "send") == 0) {
+        return wx_cmd_send(argc - 2, argv + 2);
+    }
+    if (strcmp(cmd, "status") == 0) {
+        return cmd_status();
+    }
+    if (strcmp(cmd, "daemon") == 0) {
+        return cmd_daemon(argc - 2, argv + 2);
+    }
+    if (strcmp(cmd, "qr") == 0) {
+        if (argc < 3) {
+            fprintf(stderr, "用法：wxpush qr \"文本\"\n");
+            return EXIT_ERR;
+        }
+        return wx_qr_render(argv[2], stdout) == 0 ? 0 : EXIT_ERR;
+    }
+
+    fprintf(stderr, "未知命令：%s\n\n", cmd);
+    usage(stderr);
+    return EXIT_ERR;
+}

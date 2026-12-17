@@ -1,0 +1,4 @@
+.build/
+wxpush
+tests/*.log
+tests/.mock/

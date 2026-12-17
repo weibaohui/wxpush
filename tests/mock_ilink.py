@@ -7,7 +7,8 @@
 环境变量：
   MOCK_LOG      日志文件路径
   MOCK_UPDATES  getupdates 行为：message（默认）/ empty / expired / error
-  MOCK_SEND     sendmessage 行为：ok（默认）/ error / expired / http500
+  MOCK_SEND     sendmessage 行为：ok（默认）/ error / expired / http500 /
+                fail-once（第一次返错，之后成功）
   MOCK_QR       get_qrcode_status 行为：confirmed（默认）/ expired / wait
 """
 
@@ -26,6 +27,7 @@ SEND_MODE = os.environ.get("MOCK_SEND", "ok")
 QR_MODE = os.environ.get("MOCK_QR", "confirmed")
 
 LOG_LOCK = threading.Lock()
+SEND_COUNT = 0
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -104,6 +106,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json({"error": "unknown endpoint"}, status=404)
 
     def do_POST(self):
+        global SEND_COUNT
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b""
         self._record(body)
@@ -146,7 +149,15 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path.endswith("/sendmessage"):
-            if SEND_MODE == "error":
+            if SEND_MODE == "fail-once":
+                with LOG_LOCK:
+                    SEND_COUNT += 1
+                    first = SEND_COUNT == 1
+                if first:
+                    self._send_json({"ret": -3, "errmsg": "mock transient failure"})
+                else:
+                    self._send_json({"ret": 0})
+            elif SEND_MODE == "error":
                 self._send_json({"ret": -3, "errmsg": "mock send failure"})
             elif SEND_MODE == "expired":
                 self._send_json({"ret": -14, "errmsg": "token expired"})

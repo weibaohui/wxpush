@@ -26,7 +26,7 @@ echo "该喝水了" | ./wxpush send
 
 `login` 成功后会把 `bot_token` 与登录返回的 `baseurl` 写入
 `~/.config/wxpush/conf.ini`（权限 0600）。`bind` 只是提前抓一次
-`context_token`，日常 `send` 会自动完成同样的等待。
+`context_token`；日常 `send` 发现凭据缺失时，会自动完成同样的等待。
 
 ## 为什么必须先给 ClawBot 发一条消息
 
@@ -37,8 +37,20 @@ iLink 协议不允许 bot 凭空主动推送：每条下行消息都必须携带
 - 从没和 ClawBot 说过话 → 没有 `context_token` → 发不出去；
 - 太久没说话 → token 可能过期 → 重新发一条即可。
 
-`wxpush send` 在缺少 token 时会提示你发消息，并阻塞等待最多 40 秒。
-`wxpush daemon` 常驻长轮询则会在你每次发消息时刷新 token，让后续推送始终可用。
+### 发送策略
+
+`wxpush send` 默认直接用配置里缓存的 `context_token` 发送，发送前不做任何
+`getupdates`，因此没有额外延迟。只有当服务端返回 `ret != 0` 时，才会完整拉一次
+`getupdates`（最多 40 秒）刷新会话凭据，并重发一次；仍然失败就以退出码 1 结束，
+并在 stderr 打印 `ret` 与 `errmsg`。刷新和重试都只做一次，不会循环。
+`ret == -14` 表示登录凭据 `bot_token` 已失效，此时直接提示重新运行
+`wxpush login`，不再重试。
+
+配置里没有 `context_token` 时是另一条路径：`send` 会提示你先在微信里给 ClawBot
+发一条消息，并阻塞等待最多 40 秒来获取凭据。
+
+`wxpush daemon` 是可选功能：它是一个常驻长轮询，只接收消息并刷新
+`context_token`，本身不发送任何消息。
 
 ## 命令
 
@@ -48,7 +60,7 @@ wxpush bind                   等待用户消息，抓取 context_token 与 wxid
 wxpush send [选项] [内容]     发送；无参数时从 stdin 读取
 wxpush send -t "标题" "内容" 标题与正文以换行分隔
 wxpush status                 登录状态、接口地址、配置路径
-wxpush daemon [--interval 30] 常驻长轮询，持续刷新 context_token
+wxpush daemon [--interval 30] 常驻长轮询，只刷新 context_token（不发送消息）
 wxpush help
 ```
 
@@ -179,8 +191,9 @@ make clean
 ```
 
 自测覆盖：登录取码参数、配置落盘与 0600、baseurl 采用；bind 的
-`context_token`/`from_user_id`/游标提取；sendmessage 逐字段校验；请求头与
-`X-WECHAT-UIN`；`ret=-14` 不重试；业务错误透出；无会话凭据提示；管道输入；
+`context_token`/`from_user_id`/游标提取；sendmessage 逐字段校验；发送前不发
+`getupdates`；首次发送失败后刷新并重发成功；连续失败透出 `ret`/`errmsg`；
+请求头与 `X-WECHAT-UIN`；`ret=-14` 不刷新、不重试；无会话凭据提示；管道输入；
 未登录；4000 字节拆分；二维码字符与行宽。真实扫码不参与自动化测试。
 
 ## 代码结构
@@ -191,7 +204,7 @@ src/conf.c conf.h     配置读写（0600、原子替换）
 src/http.c http.h     libcurl 封装，错误透出 HTTP code + body 前 200 字节
 src/ilink.c ilink.h   协议请求层、getupdates、sendmessage、daemon
 src/login.c           扫码登录流程（拆分自 ilink.c，保持单文件 <300 行）
-src/send.c send.h     send 子命令、报文构造、4000 字节切分
+src/send.c send.h     sendmessage 报文构造、发送与失败刷新重试、4000 字节切分
 src/qr.c qr.h         ANSI 半块字符二维码；macOS 下 ImageIO 导出 PNG
 src/util.c util.h     base64、随机数、时间戳、UTF-8 切分、URL 编码
 src/third_party/yyjson/     JSON（MIT）

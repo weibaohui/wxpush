@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "conf.h"
 #include "ilink.h"
@@ -93,6 +94,89 @@ static int cmd_bind(void)
     return 0;
 }
 
+/* 把标题与正文合成最终文本 */
+static char *compose_text(const char *title, const char *text)
+{
+    size_t n;
+    char *out;
+
+    if (title == NULL || title[0] == '\0') {
+        return strdup(text);
+    }
+    n = strlen(title) + strlen(text) + 2;
+    out = malloc(n);
+    if (out != NULL) {
+        snprintf(out, n, "%s\n%s", title, text);
+    }
+    return out;
+}
+
+static int cmd_send(int argc, char **argv)
+{
+    const char *title = NULL;
+    const char *text = NULL;
+    char *stdin_text = NULL;
+    char *composed;
+    WxConf c;
+    int i;
+    int rc;
+
+    for (i = 0; i < argc; i++) {
+        if ((strcmp(argv[i], "-t") == 0 || strcmp(argv[i], "--title") == 0) &&
+            i + 1 < argc) {
+            title = argv[++i];
+        } else if (text == NULL) {
+            text = argv[i];
+        } else {
+            fprintf(stderr, "提示：只接受一段内容，多余参数已忽略\n");
+            break;
+        }
+    }
+
+    if (wx_conf_load(&c) != 0) {
+        fprintf(stderr, "错误：无法定位配置目录\n");
+        return EXIT_ERR;
+    }
+    if (c.bot_token[0] == '\0') {
+        fprintf(stderr, "还没登录，请先运行 wxpush login\n");
+        return EXIT_ERR;
+    }
+
+    if (text == NULL) {
+        if (isatty(STDIN_FILENO)) {
+            fprintf(stderr,
+                    "缺少内容：wxpush send \"内容\" 或 echo ... | wxpush send\n");
+            return EXIT_ERR;
+        }
+        stdin_text = wx_read_stdin();
+        if (stdin_text == NULL) {
+            fprintf(stderr, "错误：读取标准输入失败\n");
+            return EXIT_ERR;
+        }
+        wx_rtrim(stdin_text);
+        text = stdin_text;
+    }
+    if (text[0] == '\0') {
+        fprintf(stderr, "错误：内容为空\n");
+        free(stdin_text);
+        return EXIT_ERR;
+    }
+
+    composed = compose_text(title, text);
+    free(stdin_text);
+    if (composed == NULL) {
+        fprintf(stderr, "错误：内存不足\n");
+        return EXIT_ERR;
+    }
+    if (wx_send_ensure_context(&c) != 0) {
+        free(composed);
+        return EXIT_ERR;
+    }
+    rc = wx_send_text(&c, composed);
+    free(composed);
+    return rc;
+}
+
 static int cmd_status(void)
 {
     WxConf c;
@@ -162,7 +246,7 @@ int main(int argc, char **argv)
         return cmd_bind();
     }
     if (strcmp(cmd, "send") == 0) {
-        return wx_cmd_send(argc - 2, argv + 2);
+        return cmd_send(argc - 2, argv + 2);
     }
     if (strcmp(cmd, "status") == 0) {
         return cmd_status();

@@ -177,6 +177,12 @@ ok = (m["to_user_id"] == "wxid_user_1"
       and b["base_info"]["channel_version"] == "2.4.10")
 sys.exit(0 if ok else 1)
 '
+check_log "发送前没有 getupdates 请求" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+u = [e for e in es if e["path"].endswith("/getupdates")]
+sys.exit(0 if len(u) == 0 else 1)
+'
 check_log "请求头与 X-WECHAT-UIN 正确" '
 import json, os, sys
 es = [json.loads(l) for l in open(os.environ["LOG"])]
@@ -200,15 +206,17 @@ write_conf "$WXPUSH_CONF_DIR" seed-token ctx-token-1 wxid_user_1
 run send "x"
 assert_rc_nonzero "-14 时退出码非 0"
 assert_err_has "重新" "-14 时提示重新登录"
-check_log "-14 时只尝试一次发送" '
+assert_err_has "wxpush login" "-14 时提示重新运行 login"
+check_log "-14 时只尝试一次发送且不刷新" '
 import json, os, sys
 es = [json.loads(l) for l in open(os.environ["LOG"])]
 s = [e for e in es if e["path"].endswith("/sendmessage")]
-sys.exit(0 if len(s) == 1 else 1)
+u = [e for e in es if e["path"].endswith("/getupdates")]
+sys.exit(0 if len(s) == 1 and len(u) == 0 else 1)
 '
 stop_mock
 
-echo "== 5. sendmessage ret!=0：透出 errmsg =="
+echo "== 5. sendmessage ret!=0：刷新一次后重发，仍失败则透出 errmsg =="
 start_mock message error
 export WXPUSH_CONF_DIR="$WORK/c5"
 write_conf "$WXPUSH_CONF_DIR" seed-token ctx-token-1 wxid_user_1
@@ -216,6 +224,36 @@ run send "x"
 assert_rc_nonzero "业务失败时退出码非 0"
 assert_err_has "mock send failure" "stderr 含 errmsg"
 assert_err_has "-3" "stderr 含 ret 码"
+check_log "恰好发送两次且只刷新一次" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+s = [e for e in es if e["path"].endswith("/sendmessage")]
+u = [e for e in es if e["path"].endswith("/getupdates")]
+sys.exit(0 if len(s) == 2 and len(u) == 1 else 1)
+'
+stop_mock
+
+echo "== 5b. 首次发送失败后刷新并重发成功 =="
+start_mock message fail-once
+export WXPUSH_CONF_DIR="$WORK/c5b"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-token-1 wxid_user_1
+run send "retry me"
+assert_rc 0 "刷新后重发成功退出码为 0"
+assert_out_has "已发送" "重发成功后输出已发送"
+check_log "日志里恰好两条 sendmessage" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+s = [e for e in es if e["path"].endswith("/sendmessage")]
+sys.exit(0 if len(s) == 2 else 1)
+'
+check_log "失败后才 getupdates，随后重发" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+paths = [e["path"].rsplit("/", 1)[-1] for e in es]
+want = ["sendmessage", "getupdates", "sendmessage"]
+got = [p for p in paths if p in want]
+sys.exit(0 if got == want else 1)
+'
 stop_mock
 
 echo "== 6. 无 context_token 且无消息：提示去微信发消息 =="
@@ -296,6 +334,25 @@ then
     ok "二维码非空、行宽一致、字符合法"
 else
     bad "二维码渲染不符合预期"
+fi
+
+echo "== 11. make install 到临时目录 =="
+INSTALL_TMP="$WORK/install"
+if make -C "$ROOT" install INSTALL_DIR="$INSTALL_TMP" \
+    >"$WORK/install.out" 2>&1; then
+    ok "make install 退出码为 0"
+else
+    bad "make install 失败"
+fi
+if [ -x "$INSTALL_TMP/wxpush" ]; then
+    ok "安装后的 wxpush 存在且可执行"
+else
+    bad "安装目录里没有可执行的 wxpush"
+fi
+if grep -qF "$INSTALL_TMP/wxpush" "$WORK/install.out"; then
+    ok "输出打印实际安装路径"
+else
+    bad "未打印实际安装路径"
 fi
 
 echo

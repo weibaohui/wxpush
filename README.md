@@ -16,7 +16,8 @@ make build
 ./wxpush login
 
 # 2. 在微信里给 ClawBot 发任意一条消息（必须，见下文）
-./wxpush bind
+./wxpush bind              # 默认在 60 秒窗口内反复长轮询
+./wxpush bind --wait 120   # 也可以自定义总等待窗口（秒）
 
 # 3. 之后随时推送
 ./wxpush send "18:30 开会"
@@ -27,6 +28,25 @@ echo "该喝水了" | ./wxpush send
 `login` 成功后会把 `bot_token` 与登录返回的 `baseurl` 写入
 `~/.config/wxpush/conf.ini`（权限 0600）。`bind` 只是提前抓一次
 `context_token`；日常 `send` 发现凭据缺失时，会自动完成同样的等待。
+
+## bind 的等待策略
+
+iLink 服务端对 `getupdates` 的挂起时长并不固定：同样一次请求可能 0.3 秒
+返回，也可能十几秒甚至超过单次客户端超时才返回。因此 `bind` 不再「发一次
+长轮询、超时即失败」，而是在一个**总等待窗口**（默认 60 秒，`--wait <秒>`
+可改）内反复长轮询：
+
+- 单次长轮询超时默认 35 秒，并跟随响应里的 `longpolling_timeout_ms`；
+- 单次请求超时不会超过窗口剩余时间；
+- 客户端超时视为**正常空响应**：不打印错误，立即发起下一轮；
+- 普通网络 / 协议错误等 2 秒重试（环境变量 `WXPUSH_RETRY_MS` 可覆盖），
+  不会因为一次抖动直接失败；
+- 窗口结束仍没有消息时，提示「没有收到消息：请先在微信里给 ClawBot
+  发一条任意消息」并以退出码 1 结束；
+- `ret == -14` 仍然立即失败，提示重新运行 `wxpush login`。
+
+`send` 在没有 `context_token` 时走的是同一套循环，因此同样能扛住超过
+35 秒的服务端挂起，`send` 的其余发送策略不变。
 
 ## 为什么必须先给 ClawBot 发一条消息
 
@@ -47,7 +67,8 @@ iLink 协议不允许 bot 凭空主动推送：每条下行消息都必须携带
 `wxpush login`，不再重试。
 
 配置里没有 `context_token` 时是另一条路径：`send` 会提示你先在微信里给 ClawBot
-发一条消息，并阻塞等待最多 40 秒来获取凭据。
+发一条消息，并在默认 60 秒的总等待窗口内反复长轮询来获取凭据（与 `bind`
+共用同一套循环，见上文「bind 的等待策略」）。
 
 `wxpush daemon` 是可选功能：它是一个常驻长轮询，只接收消息并刷新
 `context_token`，本身不发送任何消息。行为与官方 Node SDK
@@ -67,7 +88,8 @@ iLink 协议不允许 bot 凭空主动推送：每条下行消息都必须携带
 
 ```
 wxpush login [--png <path>]      终端二维码登录；--png 额外导出图片（macOS）
-wxpush bind                      等待用户消息，抓取 context_token 与 wxid
+wxpush bind [--wait <秒>]        在总等待窗口（默认 60 秒）内反复长轮询，
+                                 等待用户消息并抓取 context_token 与 wxid
 wxpush send [选项] [内容]        发送；无参数时从 stdin 读取
 wxpush send -t "标题" "内容"     标题与正文以换行分隔
 wxpush status                    登录状态、接口地址、配置路径
@@ -158,10 +180,12 @@ launchctl load ~/Library/LaunchAgents/com.example.wxpush.daemon.plist
 
 - `WXPUSH_CONF_DIR`：覆盖配置目录（自测用）
 - `WXPUSH_ILINK_BASE`：覆盖接口地址（切换网关或联调 mock）
-- `WXPUSH_POLL_TIMEOUT_MS`：daemon 初始长轮询超时（毫秒，默认 35000；
+- `WXPUSH_POLL_TIMEOUT_MS`：长轮询单次超时（毫秒，默认 35000；daemon 的
   `--poll-timeout` 优先）
-- `WXPUSH_RETRY_MS` / `WXPUSH_BACKOFF_MS`：daemon 失败重试 / 退避等待毫秒数
-  （默认 2000 / 30000，主要用于自测）
+- `WXPUSH_BIND_WAIT_MS`：bind / send 等凭据的总等待窗口（毫秒，默认 60000；
+  `bind --wait` 优先，主要用于自测）
+- `WXPUSH_RETRY_MS` / `WXPUSH_BACKOFF_MS`：失败重试 / 退避等待毫秒数
+  （默认 2000 / 30000；`WXPUSH_BACKOFF_MS` 仅 daemon 使用，主要用于自测）
 
 ## 退出码
 
@@ -208,12 +232,14 @@ make clean
 ```
 
 自测覆盖：登录取码参数、配置落盘与 0600、baseurl 采用；bind 的
-`context_token`/`from_user_id`/游标提取；sendmessage 逐字段校验；发送前不发
-`getupdates`；首次发送失败后刷新并重发成功；连续失败透出 `ret`/`errmsg`；
-请求头与 `X-WECHAT-UIN`；`ret=-14` 不刷新、不重试；无会话凭据提示；管道输入；
-未登录；4000 字节拆分；二维码字符与行宽；daemon 的连续空响应无等待、客户端
-超时立即重发且无警告、`longpolling_timeout_ms` 更新超时、失败重试与退避、
-`-14` 退出、收到消息后写入 `context_token`。真实扫码不参与自动化测试。
+`context_token`/`from_user_id`/游标提取；bind 首次请求超时后下一轮成功、
+窗口内无消息退出的循环行为、普通错误后重试、`-14` 只请求一次；sendmessage
+逐字段校验；发送前不发 `getupdates`；首次发送失败后刷新并重发成功；连续失败
+透出 `ret`/`errmsg`；请求头与 `X-WECHAT-UIN`；`ret=-14` 不刷新、不重试；
+无会话凭据时 send 走同一套等待循环；管道输入；未登录；4000 字节拆分；
+二维码字符与行宽；daemon 的连续空响应无等待、客户端超时立即重发且无警告、
+`longpolling_timeout_ms` 更新超时、失败重试与退避、`-14` 退出、收到消息后
+写入 `context_token`。真实扫码不参与自动化测试。
 
 ## 代码结构
 
@@ -222,6 +248,7 @@ src/main.c            CLI 解析与命令分发
 src/conf.c conf.h     配置读写（0600、原子替换）
 src/http.c http.h     libcurl 封装（毫秒超时、超时标志），错误透出 HTTP code + body 前 200 字节
 src/ilink.c ilink.h   协议请求层、getupdates、sendmessage
+src/wait.c            bind / send 共用的总等待窗口循环长轮询
 src/daemon.c          daemon 连续长轮询循环（超时、longpolling_timeout_ms、重试/退避）
 src/login.c           扫码登录流程（拆分自 ilink.c，保持单文件 <300 行）
 src/send.c send.h     sendmessage 报文构造、发送与失败刷新重试、4000 字节切分

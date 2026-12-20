@@ -282,18 +282,3 @@ int wx_ilink_poll(WxConf *c, long timeout_ms, int *got, long *next_poll_ms,
     }
     return WX_ILINK_NO_MSG;
 }
-
-int wx_ilink_bind(WxConf *c, long timeout_ms, int *got, char *err,
-                  size_t errlen)
-{
-    int rc = wx_ilink_poll(c, timeout_ms, got, NULL, err, errlen);
-
-    if (rc == WX_ILINK_TIMEOUT) {
-        snprintf(err, errlen, "请求超时");
-        return WX_ILINK_ERR;
-    }
-    if (rc == WX_ILINK_OK && !*got) {
-        return WX_ILINK_NO_MSG;
-    }
-    return rc;
-}

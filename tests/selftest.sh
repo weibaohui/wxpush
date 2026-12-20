@@ -96,6 +96,14 @@ assert_err_has() {
     if grep -qF -- "$1" "$WORK/err"; then ok "$2"; else bad "$2"; fi
 }
 
+assert_err_not_has() {
+    if grep -qF -- "$1" "$WORK/err"; then
+        bad "$2（stderr 含「$1」：$(tr '\n' ' ' <"$WORK/err")）"
+    else
+        ok "$2"
+    fi
+}
+
 assert_conf() {
     if grep -qxF -- "$1" "$WXPUSH_CONF_DIR/conf.ini"; then ok "$2"; else bad "$2"; fi
 }
@@ -237,6 +245,103 @@ sys.exit(0 if r["headers"].get("authorization") == "Bearer seed-token" else 1)
 '
 stop_mock
 
+echo "== 2a. bind：首次请求超过客户端超时，下一轮拿到消息 =="
+SCRIPT_2A="$WORK/script_2a.json"
+cat >"$SCRIPT_2A" <<'EOF'
+[
+  {"delay_ms": 1500, "json": {"ret": 0, "msgs": []}},
+  {"json": {"ret": 0, "get_updates_buf": "buf-2a", "msgs": [
+    {"message_type": 1, "from_user_id": "wxid_user_2a",
+     "context_token": "ctx-token-2a",
+     "item_list": [{"type": 1, "text_item": {"text": "hi"}}]}
+  ]}}
+]
+EOF
+start_mock script ok confirmed "$SCRIPT_2A"
+export WXPUSH_CONF_DIR="$WORK/c2a"
+write_conf "$WXPUSH_CONF_DIR" seed-token "" ""
+export WXPUSH_POLL_TIMEOUT_MS=500
+run bind --wait 10
+unset WXPUSH_POLL_TIMEOUT_MS
+assert_rc 0 "超时后下一轮拿到消息，bind 成功"
+assert_out_has "绑定成功" "输出绑定成功"
+assert_conf "ilink.context_token=ctx-token-2a" "新 context_token 写入配置"
+assert_err_not_has "请求超时" "客户端超时不打印「请求超时」"
+check_log "超时后至少发出两次 getupdates" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+u = [e for e in es if e["path"].endswith("/getupdates")]
+sys.exit(0 if len(u) >= 2 else 1)
+'
+stop_mock
+
+echo "== 2b. bind：窗口内一直无消息，结束后提示去微信发消息 =="
+SCRIPT_2B="$WORK/script_2b.json"
+cat >"$SCRIPT_2B" <<'EOF'
+[
+  {"delay_ms": 250, "json": {"ret": 0, "msgs": []}}
+]
+EOF
+start_mock script ok confirmed "$SCRIPT_2B"
+export WXPUSH_CONF_DIR="$WORK/c2b"
+write_conf "$WXPUSH_CONF_DIR" seed-token "" ""
+run bind --wait 2
+assert_rc_nonzero "窗口结束无消息时退出码非 0"
+assert_err_has "没有收到消息" "提示没有收到消息"
+assert_err_has "ClawBot" "提示先给 ClawBot 发消息"
+check_log "窗口内循环请求次数 > 1" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+u = [e for e in es if e["path"].endswith("/getupdates")]
+sys.exit(0 if len(u) > 1 else 1)
+'
+stop_mock
+
+echo "== 2c. bind：一次普通错误后重试成功 =="
+SCRIPT_2C="$WORK/script_2c.json"
+cat >"$SCRIPT_2C" <<'EOF'
+[
+  {"json": {"ret": -5, "errmsg": "mock transient failure"}},
+  {"json": {"ret": 0, "get_updates_buf": "buf-2c", "msgs": [
+    {"message_type": 1, "from_user_id": "wxid_user_2c",
+     "context_token": "ctx-token-2c",
+     "item_list": [{"type": 1, "text_item": {"text": "hi"}}]}
+  ]}}
+]
+EOF
+start_mock script ok confirmed "$SCRIPT_2C"
+export WXPUSH_CONF_DIR="$WORK/c2c"
+write_conf "$WXPUSH_CONF_DIR" seed-token "" ""
+export WXPUSH_RETRY_MS=200
+run bind --wait 5
+unset WXPUSH_RETRY_MS
+assert_rc 0 "普通错误后重试成功"
+assert_conf "ilink.context_token=ctx-token-2c" "重试后写入 context_token"
+assert_err_has "mock transient failure" "错误以警告形式打印"
+check_log "错误后恰好重试一次" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+u = [e for e in es if e["path"].endswith("/getupdates")]
+sys.exit(0 if len(u) == 2 else 1)
+'
+check_gap 0 1 "重试间隔约 200ms" 0.15 1.0
+stop_mock
+
+echo "== 2d. bind：ret=-14 只请求一次并提示重新登录 =="
+start_mock expired ok
+export WXPUSH_CONF_DIR="$WORK/c2d"
+write_conf "$WXPUSH_CONF_DIR" seed-token "" ""
+run bind --wait 5
+assert_rc_nonzero "-14 时 bind 退出码非 0"
+assert_err_has "重新运行 wxpush login" "-14 时提示重新运行 login"
+check_log "-14 时只请求一次 getupdates" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+u = [e for e in es if e["path"].endswith("/getupdates")]
+sys.exit(0 if len(u) == 1 else 1)
+'
+stop_mock
+
 echo "== 3. send：sendmessage 字段逐项校验 =="
 start_mock message ok
 export WXPUSH_CONF_DIR="$WORK/c3"
@@ -342,20 +447,59 @@ sys.exit(0 if got == want else 1)
 '
 stop_mock
 
-echo "== 6. 无 context_token 且无消息：提示去微信发消息 =="
-start_mock empty ok
+echo "== 6. 无 context_token 且窗口内无消息：反复等待后提示去微信发消息 =="
+SCRIPT_6="$WORK/script_6.json"
+cat >"$SCRIPT_6" <<'EOF'
+[
+  {"delay_ms": 200, "json": {"ret": 0, "msgs": []}}
+]
+EOF
+start_mock script ok confirmed "$SCRIPT_6"
 export WXPUSH_CONF_DIR="$WORK/c6"
 write_conf "$WXPUSH_CONF_DIR" seed-token "" ""
+export WXPUSH_BIND_WAIT_MS=700 WXPUSH_POLL_TIMEOUT_MS=1000
 run send "x"
+unset WXPUSH_BIND_WAIT_MS WXPUSH_POLL_TIMEOUT_MS
 assert_rc_nonzero "无会话凭据时退出码非 0"
 assert_err_has "ClawBot" "提示给 ClawBot 发消息"
 assert_err_has "微信" "提示在微信里操作"
-check_log "只拉一次 getupdates 且不发送" '
+check_log "窗口内多次 getupdates 且不发送" '
 import json, os, sys
 es = [json.loads(l) for l in open(os.environ["LOG"])]
 u = [e for e in es if e["path"].endswith("/getupdates")]
 s = [e for e in es if e["path"].endswith("/sendmessage")]
-sys.exit(0 if len(u) == 1 and len(s) == 0 else 1)
+sys.exit(0 if len(u) > 1 and len(s) == 0 else 1)
+'
+stop_mock
+
+echo "== 6b. send 无 token：先超时、下一轮拿到消息后发送成功 =="
+SCRIPT_6B="$WORK/script_6b.json"
+cat >"$SCRIPT_6B" <<'EOF'
+[
+  {"delay_ms": 1500, "json": {"ret": 0, "msgs": []}},
+  {"json": {"ret": 0, "get_updates_buf": "buf-6b", "msgs": [
+    {"message_type": 1, "from_user_id": "wxid_user_6b",
+     "context_token": "ctx-token-6b",
+     "item_list": [{"type": 1, "text_item": {"text": "hi"}}]}
+  ]}}
+]
+EOF
+start_mock script ok confirmed "$SCRIPT_6B"
+export WXPUSH_CONF_DIR="$WORK/c6b"
+write_conf "$WXPUSH_CONF_DIR" seed-token "" ""
+export WXPUSH_POLL_TIMEOUT_MS=500 WXPUSH_BIND_WAIT_MS=10000
+run send "retry path"
+unset WXPUSH_POLL_TIMEOUT_MS WXPUSH_BIND_WAIT_MS
+assert_rc 0 "超时后拿到凭据并发送成功"
+assert_out_has "已发送" "输出已发送"
+assert_conf "ilink.context_token=ctx-token-6b" "send 写入新 context_token"
+assert_err_not_has "请求超时" "ensure_context 超时不打印错误"
+check_log "两次 getupdates 后发送一次" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+u = [e for e in es if e["path"].endswith("/getupdates")]
+s = [e for e in es if e["path"].endswith("/sendmessage")]
+sys.exit(0 if len(u) >= 2 and len(s) == 1 else 1)
 '
 stop_mock
 

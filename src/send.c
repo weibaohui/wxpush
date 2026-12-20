@@ -7,6 +7,8 @@
  * 再重发一次；仍失败则以退出码 1 结束并打印 ret 与 errmsg。
  * ret == -14 表示 bot_token 失效，直接提示重新登录，不重试。
  * 刷新与重试各最多一次，绝不循环。
+ * 缺少 context_token 时由 wx_send_ensure_context 在总等待窗口内循环
+ * 长轮询（与 bind 共用实现，见 wait.c）。
  */
 #include "send.h"
 
@@ -213,7 +215,7 @@ int wx_send_text(WxConf *c, const char *text)
 
 /*
  * 确保有可用的 context_token。协议要求先有用户发来的消息才有会话凭据，
- * 因此这里主动拉一次 getupdates（最多 40 秒）。
+ * 因此这里在总等待窗口内循环长轮询（默认 60 秒，与 bind 共用同一套逻辑）。
  */
 int wx_send_ensure_context(WxConf *c)
 {
@@ -225,9 +227,9 @@ int wx_send_ensure_context(WxConf *c)
         return 0;
     }
     printf("还没有会话凭据：请在微信里给 ClawBot 发任意一条消息，"
-           "正在等待（最多 40 秒）…\n");
+           "正在等待（默认最多 60 秒）…\n");
     fflush(stdout);
-    rc = wx_ilink_bind(c, 40000, &got, err, sizeof(err));
+    rc = wx_ilink_bind(c, 0, &got, err, sizeof(err));
     if (rc == WX_ILINK_TOKEN_EXPIRED) {
         fprintf(stderr, "bot_token 已失效，请重新运行 wxpush login\n");
         return -1;

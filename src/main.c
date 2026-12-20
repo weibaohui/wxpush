@@ -21,7 +21,8 @@ static void usage(FILE *out)
             "wxpush —— 把提醒文字推送到个人微信（iLink / ClawBot）\n\n"
             "用法：\n"
             "  wxpush login [--png <path>]   扫码登录，保存 bot_token\n"
-            "  wxpush bind                   等待你给 ClawBot 发消息，抓取会话凭据\n"
+            "  wxpush bind [--wait <秒>]     等待你给 ClawBot 发消息，抓取会话凭据；\n"
+            "                                --wait 为总等待窗口，默认 60 秒\n"
             "  wxpush send [选项] [内容]     发送提醒；内容可来自参数或 stdin\n"
             "  wxpush send -t \"标题\" \"内容\" 带一行标题发送\n"
             "  wxpush status                 查看登录与配置状态\n"
@@ -67,19 +68,36 @@ static int cmd_login(int argc, char **argv)
     return wx_ilink_login(&c, png) == WX_ILINK_OK ? 0 : EXIT_ERR;
 }
 
-static int cmd_bind(void)
+static int cmd_bind(int argc, char **argv)
 {
+    long wait_ms = 0; /* 0 表示使用环境变量或默认 60 秒 */
     WxConf c;
     char err[512] = "";
     int got = 0;
+    int i;
     int rc;
 
+    for (i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--wait") == 0 && i + 1 < argc) {
+            char *end = NULL;
+            long sec = strtol(argv[++i], &end, 10);
+            if (end == argv[i] || *end != '\0' || sec <= 0 || sec > 86400) {
+                fprintf(stderr, "无效的 --wait：%s\n", argv[i]);
+                return EXIT_ERR;
+            }
+            wait_ms = sec * 1000L;
+        } else {
+            fprintf(stderr, "未知参数：%s\n", argv[i]);
+            return EXIT_ERR;
+        }
+    }
     if (wx_conf_load(&c) != 0 || !require_login(&c)) {
         return EXIT_ERR;
     }
-    printf("请在微信里给 ClawBot 发任意一条消息，正在等待（最多 40 秒）…\n");
+    printf("请在微信里给 ClawBot 发任意一条消息，正在等待（最多 %ld 秒）…\n",
+           wait_ms > 0 ? wait_ms / 1000 : 60);
     fflush(stdout);
-    rc = wx_ilink_bind(&c, 40, &got, err, sizeof(err));
+    rc = wx_ilink_bind(&c, wait_ms, &got, err, sizeof(err));
     if (rc == WX_ILINK_TOKEN_EXPIRED) {
         fprintf(stderr, "bot_token 已失效，请重新运行 wxpush login\n");
         return EXIT_ERR;
@@ -89,7 +107,8 @@ static int cmd_bind(void)
         return EXIT_ERR;
     }
     if (rc != WX_ILINK_OK || !got) {
-        fprintf(stderr, "没有收到消息，请确认已给 ClawBot 发送消息后重试\n");
+        fprintf(stderr,
+                "没有收到消息：请先在微信里给 ClawBot 发一条任意消息\n");
         return EXIT_ERR;
     }
     printf("绑定成功：wxid=%s\n", c.to_user_id);
@@ -248,7 +267,7 @@ int main(int argc, char **argv)
         return cmd_login(argc - 2, argv + 2);
     }
     if (strcmp(cmd, "bind") == 0) {
-        return cmd_bind();
+        return cmd_bind(argc - 2, argv + 2);
     }
     if (strcmp(cmd, "send") == 0) {
         return cmd_send(argc - 2, argv + 2);

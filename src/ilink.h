@@ -55,9 +55,14 @@ int wx_ilink_poll(WxConf *c, long timeout_ms, int *got, long *next_poll_ms,
                   char *err, size_t errlen);
 
 /*
- * bind 与 poll 相同，只是错误文案更贴近首次绑定场景。
+ * 在总等待窗口内循环调用 wx_ilink_poll，直到拿到消息或窗口结束。
+ * window_ms <= 0 时依次取 WXPUSH_BIND_WAIT_MS / 默认 60 秒。
+ * 单次长轮询默认 35 秒，并跟随响应的 longpolling_timeout_ms；客户端超时
+ * 视为空响应继续，普通错误等 2 秒重试（WXPUSH_RETRY_MS 可覆盖）。
+ * 返回 WX_ILINK_OK（*got == 1）、WX_ILINK_NO_MSG（窗口结束无消息）或
+ *      WX_ILINK_TOKEN_EXPIRED（ret == -14，需重新登录）。
  */
-int wx_ilink_bind(WxConf *c, long timeout_ms, int *got, char *err,
+int wx_ilink_bind(WxConf *c, long window_ms, int *got, char *err,
                   size_t errlen);
 
 /*

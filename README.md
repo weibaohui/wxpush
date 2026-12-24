@@ -32,6 +32,23 @@ echo "该喝水了" | ./wxpush send
 `~/.config/wxpush/conf.ini`（权限 0600）。`bind` 只是提前抓一次
 `context_token`；日常 `send` 发现凭据缺失时，会自动完成同样的等待。
 
+## 支持的内容格式
+
+| 类型 | 支持情况 | 说明 |
+| --- | --- | --- |
+| 纯文本 | 支持 | 参数或 stdin 传入 UTF-8 文本；按 4000 字节自动拆分，以纯文本 `text_item` 发送 |
+| 图片 | 支持 `--image` | jpg/jpeg/png/gif/webp/bmp |
+| 音频 | 支持 `--audio` | mp3/wav/ogg/opus/m4a/aac/flac/amr/silk；作为可播放的文件附件发送 |
+| 视频 | 支持 `--video` | mp4/mov/m4v/webm/mkv/avi；推荐 H.264/AAC MP4 |
+| 原生语音气泡 | 实验性 `--voice` | silk/mp3/amr/ogg；当前微信客户端可能不显示第三方语音气泡 |
+| 通用文件/文档 | 不支持 | 暂无 `--file` 附件命令，不支持发送 PDF、ZIP、DOCX 等任意文件 |
+| Markdown | 不支持渲染 | 不解析 Markdown；`**粗体**`、标题、列表、代码块等会原样作为纯文本发送 |
+| HTML | 不支持渲染 | 不解析 HTML；`<b>`、`<a>`、`<div>` 等标签会原样作为纯文本发送，不会生成富文本或网页 |
+
+wxpush 只构造 iLink 的纯文本 / 媒体 item，本身不提供 Markdown 或 HTML
+渲染。URL 是否在微信里自动变成可点击链接，取决于微信客户端行为。需要富文本
+排版时，可先把内容渲染成图片，再用 `wxpush send --image <path>` 发送。
+
 ## bind 的等待策略
 
 iLink 服务端对 `getupdates` 的挂起时长并不固定：同样一次请求可能 0.3 秒
@@ -118,13 +135,15 @@ wxpush daemon [--poll-timeout 35]
 wxpush help
 ```
 
-文本上限 4000 字节（UTF-8 安全边界），超长会自动拆成多条依次发送。
+文本按纯文本发送（不解析 Markdown/HTML），上限 4000 字节（UTF-8 安全边界），
+超长会自动拆成多条依次发送。
 
 ## 媒体消息
 
 `wxpush send` 支持 `--image`、`--audio`、`--video` 和实验性的 `--voice`。
 一次命令只能带一种媒体；可以同时附带 `-t "标题"`、一段说明文字，或通过
-stdin 传入说明文字。
+stdin 传入说明文字。通用文件（PDF/ZIP/DOCX 等）暂不支持，音频请使用
+`--audio` 作为文件附件发送。
 
 | 选项 | 上传 `media_type` | 发送 item | 支持扩展名 | 说明 |
 | --- | --- | --- | --- | --- |

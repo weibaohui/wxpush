@@ -7,16 +7,12 @@
  *   - POST 额外带 AuthorizationType / Authorization / X-WECHAT-UIN
  *   - GET（取码、轮询）只带公共头
  */
-#define _POSIX_C_SOURCE 200809L
-
 #include "ilink.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include "http.h"
 #include "third_party/yyjson/yyjson.h"
@@ -90,57 +86,6 @@ static const char *jstr(yyjson_val *obj, const char *key)
 {
     yyjson_val *v = yyjson_obj_get(obj, key);
     return (v != NULL && yyjson_is_str(v)) ? yyjson_get_str(v) : NULL;
-}
-
-/*
- * getupdates 游标是服务端会话状态。daemon 和 send 可能同时运行，
- * 必须串行化轮询并共享配置里的最新游标，避免用旧快照刷新凭据。
- */
-static int poll_lock(const WxConf *c, int *lock_fd)
-{
-    char dir[WX_PATH_MAX_];
-    char path[WX_PATH_MAX_ + 8];
-    char *slash;
-    struct flock lock;
-    int fd;
-
-    *lock_fd = -1;
-    snprintf(path, sizeof(path), "%s.lock", c->path);
-    snprintf(dir, sizeof(dir), "%s", c->path);
-    slash = strrchr(dir, '/');
-    if (slash != NULL) {
-        *slash = '\0';
-        if (wx_conf_mkdir_p(dir) != 0) {
-            return -1;
-        }
-    }
-    fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (fd < 0) {
-        return -1;
-    }
-    memset(&lock, 0, sizeof(lock));
-    lock.l_type = F_WRLCK;
-    lock.l_whence = SEEK_SET;
-    if (fcntl(fd, F_SETLKW, &lock) != 0) {
-        close(fd);
-        return -1;
-    }
-    *lock_fd = fd;
-    return 0;
-}
-
-static void poll_unlock(int *lock_fd)
-{
-    if (*lock_fd >= 0) {
-        struct flock lock;
-
-        memset(&lock, 0, sizeof(lock));
-        lock.l_type = F_UNLCK;
-        lock.l_whence = SEEK_SET;
-        fcntl(*lock_fd, F_SETLK, &lock);
-        close(*lock_fd);
-        *lock_fd = -1;
-    }
 }
 
 /*
@@ -292,11 +237,28 @@ int wx_ilink_poll(WxConf *c, long timeout_ms, int *got, long *next_poll_ms,
     }
     *got = 0;
 
-    if (poll_lock(c, &lock_fd) != 0) {
-        snprintf(err, errlen, "无法锁定会话状态：%s", strerror(errno));
-        return WX_ILINK_ERR;
+    {
+        long long started = wx_now_ms();
+        int lock_rc = wx_conf_lock(c->path, timeout_ms > 0 ? timeout_ms : 0,
+                                   &lock_fd);
+
+        if (lock_rc == 1) {
+            snprintf(err, errlen, "等待会话锁超时");
+            return WX_ILINK_LOCK_TIMEOUT;
+        }
+        if (lock_rc != 0) {
+            snprintf(err, errlen, "无法锁定会话状态：%s", strerror(errno));
+            return WX_ILINK_ERR;
+        }
+        timeout_ms -= (long)(wx_now_ms() - started);
+        if (timeout_ms <= 0) {
+            wx_conf_unlock(&lock_fd);
+            snprintf(err, errlen, "等待会话锁超时");
+            return WX_ILINK_LOCK_TIMEOUT;
+        }
     }
-    if (wx_conf_load(&shared) != 0) {
+    if (wx_conf_load(&shared) != 0 ||
+        (shared.bot_token[0] == '\0' && c->bot_token[0] != '\0')) {
         shared = *c;
     }
     *c = shared;
@@ -306,7 +268,7 @@ int wx_ilink_poll(WxConf *c, long timeout_ms, int *got, long *next_poll_ms,
     md = yyjson_mut_doc_new(NULL);
     if (md == NULL) {
         snprintf(err, errlen, "内存不足，无法构造请求");
-        poll_unlock(&lock_fd);
+        wx_conf_unlock(&lock_fd);
         return WX_ILINK_ERR;
     }
     root = yyjson_mut_obj(md);
@@ -319,14 +281,14 @@ int wx_ilink_poll(WxConf *c, long timeout_ms, int *got, long *next_poll_ms,
     yyjson_mut_doc_free(md);
     if (body == NULL) {
         snprintf(err, errlen, "构造请求失败");
-        poll_unlock(&lock_fd);
+        wx_conf_unlock(&lock_fd);
         return WX_ILINK_ERR;
     }
 
     if (api_call(c, c->base_url, "POST", "ilink/bot/getupdates", body,
                  timeout_ms, &doc, &timed_out, err, errlen) != 0) {
         free(body);
-        poll_unlock(&lock_fd);
+        wx_conf_unlock(&lock_fd);
         return timed_out ? WX_ILINK_TIMEOUT : WX_ILINK_ERR;
     }
     free(body);
@@ -338,14 +300,14 @@ int wx_ilink_poll(WxConf *c, long timeout_ms, int *got, long *next_poll_ms,
     if (ret == -14) {
         snprintf(err, errlen, "bot_token 已失效（ret=-14）");
         yyjson_doc_free(doc);
-        poll_unlock(&lock_fd);
+        wx_conf_unlock(&lock_fd);
         return WX_ILINK_TOKEN_EXPIRED;
     }
     if (ret != 0) {
         snprintf(err, errlen, "getupdates 失败：ret=%d errmsg=%s", ret,
                  json_errmsg(doc));
         yyjson_doc_free(doc);
-        poll_unlock(&lock_fd);
+        wx_conf_unlock(&lock_fd);
         return WX_ILINK_ERR;
     }
 
@@ -359,7 +321,7 @@ int wx_ilink_poll(WxConf *c, long timeout_ms, int *got, long *next_poll_ms,
     if (wx_conf_save(c) != 0) {
         fprintf(stderr, "警告：无法保存会话游标\n");
     }
-    poll_unlock(&lock_fd);
+    wx_conf_unlock(&lock_fd);
 
     if (found) {
         *got = 1;

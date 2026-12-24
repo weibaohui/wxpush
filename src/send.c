@@ -114,9 +114,11 @@ static int post_message(WxConf *c, const char *body, char *err, size_t errlen)
             if (c->context_token_at > 0) {
                 age_ms = wx_now_ms() - c->context_token_at;
                 if (age_ms < 0) {
-                    age_ms = 0;
+                    snprintf(age, sizeof(age), "%s", "刷新时间未知");
+                } else {
+                    snprintf(age, sizeof(age), "%lld 秒前刷新",
+                             age_ms / 1000);
                 }
-                snprintf(age, sizeof(age), "%lld 秒前刷新", age_ms / 1000);
             } else {
                 snprintf(age, sizeof(age), "%s", "刷新时间未知");
             }
@@ -135,33 +137,55 @@ static int post_message(WxConf *c, const char *body, char *err, size_t errlen)
     return POST_OK;
 }
 
-/* 发送前读取 daemon 刚写回的最新会话状态 */
-static int reload_shared_conf(WxConf *c)
+static int conf_has_session(const WxConf *c)
+{
+    return c->bot_token[0] != '\0' && c->to_user_id[0] != '\0' &&
+           c->context_token[0] != '\0';
+}
+
+/* 发送前读取 daemon 刚写回的最新会话状态，同时保留刚取得的未落盘凭据 */
+static int reload_shared_conf(WxConf *c, char *err, size_t errlen)
 {
     WxConf latest;
 
     if (wx_conf_load(&latest) != 0) {
+        if (conf_has_session(c)) {
+            return 0;
+        }
+        snprintf(err, errlen, "读取会话配置失败");
         return -1;
     }
-    if (latest.bot_token[0] == '\0' || latest.to_user_id[0] == '\0' ||
-        latest.context_token[0] == '\0') {
+    if (c->bot_token[0] != '\0' && latest.bot_token[0] != '\0' &&
+        strcmp(c->bot_token, latest.bot_token) != 0) {
+        *c = latest;
+    } else if (conf_has_session(&latest) &&
+               (!conf_has_session(c) ||
+                latest.context_token_at >= c->context_token_at)) {
+        *c = latest;
+    }
+    if (!conf_has_session(c)) {
+        snprintf(err, errlen,
+                 "缺少会话凭据：请先在微信里给 ClawBot 发一条消息");
         return -1;
     }
-    *c = latest;
     return 0;
 }
 
 /* 发送单条文本；业务失败时刷新 token 并重发一次 */
 int wx_ilink_send(WxConf *c, const char *text, char *err, size_t errlen)
 {
+    char sent_bot[WX_TOKEN_MAX];
+    char sent_user[WX_WXID_MAX];
+    char sent_context[WX_CTX_MAX];
     char *body;
     int rc;
 
-    if (reload_shared_conf(c) != 0) {
-        snprintf(err, errlen,
-                 "缺少会话凭据：请先在微信里给 ClawBot 发一条消息");
+    if (reload_shared_conf(c, err, errlen) != 0) {
         return WX_ILINK_ERR;
     }
+    snprintf(sent_bot, sizeof(sent_bot), "%s", c->bot_token);
+    snprintf(sent_user, sizeof(sent_user), "%s", c->to_user_id);
+    snprintf(sent_context, sizeof(sent_context), "%s", c->context_token);
     body = build_send_body(c, text);
     if (body == NULL) {
         snprintf(err, errlen, "构造发送请求失败");
@@ -189,19 +213,29 @@ int wx_ilink_send(WxConf *c, const char *text, char *err, size_t errlen)
             snprintf(err, errlen, "bot_token 已失效（ret=-14）");
             return WX_ILINK_TOKEN_EXPIRED;
         }
-        if (rrc != WX_ILINK_OK || !got) {
-            if (strstr(err, "ret=-2") != NULL) {
-                size_t used = strlen(err);
+        {
+            int creds_changed =
+                strcmp(c->bot_token, sent_bot) != 0 ||
+                strcmp(c->to_user_id, sent_user) != 0 ||
+                strcmp(c->context_token, sent_context) != 0;
+            int refreshed = (rrc == WX_ILINK_OK && got) ||
+                            ((rrc == WX_ILINK_NO_MSG || rrc == WX_ILINK_TIMEOUT) &&
+                             creds_changed);
 
-                if (used < errlen) {
-                    snprintf(err + used, errlen - used,
-                             "；刷新会话凭据失败：%s。请在微信里给 "
-                             "ClawBot 发一条消息，并检查 daemon 日志是否有 "
-                             "DNS/网络错误",
-                             rerr[0] != '\0' ? rerr : "没有收到可用消息");
+            if (!refreshed) {
+                if (strstr(err, "ret=-2") != NULL) {
+                    size_t used = strlen(err);
+
+                    if (used < errlen) {
+                        snprintf(err + used, errlen - used,
+                                 "；刷新会话凭据失败：%s。请在微信里给 "
+                                 "ClawBot 发一条消息，并检查 daemon 日志是否有 "
+                                 "DNS/网络错误",
+                                 rerr[0] != '\0' ? rerr : "没有收到可用消息");
+                    }
                 }
+                return WX_ILINK_ERR;
             }
-            return WX_ILINK_ERR;
         }
         body = build_send_body(c, text);
         if (body == NULL) {

@@ -213,9 +213,10 @@ static int cmd_status(void)
                                                          : WXPUSH_CHANNEL_VERSION);
     printf("用户 wxid：%s\n", c.to_user_id[0] != '\0' ? c.to_user_id : "（未绑定）");
     if (c.context_token[0] != '\0') {
-        long long age = c.context_token_at > 0
-                            ? (wx_now_ms() - c.context_token_at) / 1000
-                            : -1;
+        long long age_ms = c.context_token_at > 0
+                               ? wx_now_ms() - c.context_token_at
+                               : -1;
+        long long age = age_ms >= 0 ? age_ms / 1000 : -1;
         if (age < 0) {
             printf("会话凭据：已获取（刷新时间未知）\n");
         } else if (age >= 100) {

@@ -36,6 +36,16 @@ int wx_conf_load(WxConf *c);
 /* 以 0600 权限原子写回配置；返回 0 成功 */
 int wx_conf_save(const WxConf *c);
 
+/*
+ * 获取配置文件旁的独占锁，协调 login 与 getupdates 的读取/提交。
+ * timeout_ms < 0 表示不设截止时间；否则等待不超过该值。
+ * 返回 0 取得锁，1 等待超时，-1 其它错误。
+ */
+int wx_conf_lock(const char *conf_path, long timeout_ms, int *lock_fd);
+
+/* 释放 wx_conf_lock 取得的锁并关闭 fd */
+void wx_conf_unlock(int *lock_fd);
+
 /* 确保目录存在（递归创建），返回 0 成功 */
 int wx_conf_mkdir_p(const char *path);
 

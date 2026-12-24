@@ -5,6 +5,7 @@
  * → 拿到 bot_token 与 baseurl 后写回配置。
  * 只使用 iLink 的 GET 接口，因此请求头里不带 token。
  */
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -138,9 +139,43 @@ int wx_ilink_login(WxConf *c, const char *png_path)
                 snprintf(c->channel_version, sizeof(c->channel_version), "%s",
                          WXPUSH_CHANNEL_VERSION);
             }
-            if (wx_conf_save(c) != 0) {
-                fprintf(stderr, "错误：登录成功但保存配置失败\n");
-                return WX_ILINK_ERR;
+            {
+                WxConf latest;
+                int lock_rc;
+                int lock_fd = -1;
+                int saved = 0;
+
+                lock_rc = wx_conf_lock(c->path, 60000, &lock_fd);
+                if (lock_rc != 0) {
+                    if (lock_rc == 1) {
+                        fprintf(stderr, "错误：等待配置锁超时，登录凭据未保存\n");
+                    } else {
+                        fprintf(stderr, "错误：无法锁定配置：%s\n",
+                                strerror(errno));
+                    }
+                    return WX_ILINK_ERR;
+                }
+                if (wx_conf_load(&latest) == 0) {
+                    if (strcmp(latest.bot_token, c->bot_token) != 0) {
+                        latest.to_user_id[0] = '\0';
+                        latest.context_token[0] = '\0';
+                        latest.context_token_at = 0;
+                        latest.get_updates_buf[0] = '\0';
+                    }
+                    snprintf(latest.bot_token, sizeof(latest.bot_token), "%s",
+                             c->bot_token);
+                    snprintf(latest.base_url, sizeof(latest.base_url), "%s",
+                             c->base_url);
+                    if (wx_conf_save(&latest) == 0) {
+                        *c = latest;
+                        saved = 1;
+                    }
+                }
+                wx_conf_unlock(&lock_fd);
+                if (!saved) {
+                    fprintf(stderr, "错误：登录成功但保存配置失败\n");
+                    return WX_ILINK_ERR;
+                }
             }
             printf("\n登录成功，凭据已保存到 %s\n", c->path);
             return WX_ILINK_OK;

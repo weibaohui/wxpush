@@ -12,6 +12,7 @@
                 {"delay_ms": 可选延迟毫秒, "json": 响应对象, "status": 可选状态码}
   MOCK_SEND     sendmessage 行为：ok（默认）/ error / prepare / expired /
                 http500 / fail-once（第一次返错，之后成功）
+  MOCK_SEND_WAIT_UPDATES  fail-once 首次失败前等待的 getupdates 序号（可选）
   MOCK_QR       get_qrcode_status 行为：confirmed（默认）/ expired / wait
 """
 
@@ -28,6 +29,7 @@ from urllib.parse import parse_qs, urlparse
 LOG_PATH = os.environ.get("MOCK_LOG", "/tmp/wxpush_mock.log")
 UPDATES_MODE = os.environ.get("MOCK_UPDATES", "message")
 SEND_MODE = os.environ.get("MOCK_SEND", "ok")
+SEND_WAIT_UPDATES = int(os.environ.get("MOCK_SEND_WAIT_UPDATES", "0"))
 QR_MODE = os.environ.get("MOCK_QR", "confirmed")
 
 LOG_LOCK = threading.Lock()
@@ -200,6 +202,13 @@ class Handler(BaseHTTPRequestHandler):
                     SEND_COUNT += 1
                     first = SEND_COUNT == 1
                 if first:
+                    deadline = time.time() + 10
+                    while SEND_WAIT_UPDATES > 0 and time.time() < deadline:
+                        with LOG_LOCK:
+                            ready = UPDATES_INDEX >= SEND_WAIT_UPDATES
+                        if ready:
+                            break
+                        time.sleep(0.01)
                     self._send_json({"ret": -3, "errmsg": "mock transient failure"})
                 else:
                     self._send_json({"ret": 0})

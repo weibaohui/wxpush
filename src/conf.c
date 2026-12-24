@@ -3,15 +3,19 @@
  * 配置文件固定放在 ~/.config/wxpush/conf.ini（可被 WXPUSH_CONF_DIR 覆盖），
  * 里面保存 bot_token 等凭据，因此强制 0600。
  */
+#define _POSIX_C_SOURCE 200809L
+
 #include "conf.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "util.h"
@@ -64,6 +68,102 @@ int wx_conf_mkdir_p(const char *path)
         return -1;
     }
     return 0;
+}
+
+static void lock_sleep_ms(long ms)
+{
+    struct timespec ts;
+
+    if (ms <= 0) {
+        return;
+    }
+    ts.tv_sec = (time_t)(ms / 1000);
+    ts.tv_nsec = (long)((ms % 1000) * 1000000L);
+    nanosleep(&ts, NULL);
+}
+
+int wx_conf_lock(const char *conf_path, long timeout_ms, int *lock_fd)
+{
+    char dir[WX_PATH_MAX_];
+    char path[WX_PATH_MAX_ + 8];
+    char *slash;
+    struct flock lock;
+    long long deadline = 0;
+    int fd;
+    int saved_errno;
+
+    if (conf_path == NULL || conf_path[0] == '\0' || lock_fd == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    *lock_fd = -1;
+    if (snprintf(path, sizeof(path), "%s.lock", conf_path) >=
+        (int)sizeof(path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    if (snprintf(dir, sizeof(dir), "%s", conf_path) >= (int)sizeof(dir)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    slash = strrchr(dir, '/');
+    if (slash != NULL) {
+        *slash = '\0';
+        if (wx_conf_mkdir_p(dir) != 0) {
+            return -1;
+        }
+    }
+    fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return -1;
+    }
+    memset(&lock, 0, sizeof(lock));
+    lock.l_type = F_WRLCK;
+    lock.l_whence = SEEK_SET;
+    if (timeout_ms >= 0) {
+        deadline = wx_now_ms() + timeout_ms;
+    }
+    for (;;) {
+        if (fcntl(fd, F_SETLK, &lock) == 0) {
+            *lock_fd = fd;
+            return 0;
+        }
+        saved_errno = errno;
+        if (saved_errno != EACCES && saved_errno != EAGAIN &&
+            saved_errno != EINTR) {
+            close(fd);
+            errno = saved_errno;
+            return -1;
+        }
+        if (timeout_ms >= 0) {
+            long long now = wx_now_ms();
+            long wait_ms;
+
+            if (now >= deadline) {
+                close(fd);
+                errno = ETIMEDOUT;
+                return 1;
+            }
+            wait_ms = (long)(deadline - now);
+            lock_sleep_ms(wait_ms > 20 ? 20 : wait_ms);
+        } else {
+            lock_sleep_ms(20);
+        }
+    }
+}
+
+void wx_conf_unlock(int *lock_fd)
+{
+    if (lock_fd != NULL && *lock_fd >= 0) {
+        struct flock lock;
+
+        memset(&lock, 0, sizeof(lock));
+        lock.l_type = F_UNLCK;
+        lock.l_whence = SEEK_SET;
+        fcntl(*lock_fd, F_SETLK, &lock);
+        close(*lock_fd);
+        *lock_fd = -1;
+    }
 }
 
 int wx_conf_dir(char *out, size_t cap)
@@ -139,7 +239,15 @@ int wx_conf_load(WxConf *c)
 
     fp = fopen(c->path, "r");
     if (fp == NULL) {
-        return 0; /* 尚未登录，使用默认值 */
+        int saved_errno = errno;
+
+        if (errno == ENOENT) {
+            return 0; /* 尚未登录，使用默认值 */
+        }
+        fprintf(stderr, "错误：无法读取配置 %s：%s\n", c->path,
+                strerror(saved_errno));
+        errno = saved_errno;
+        return -1;
     }
     while (fgets(line, sizeof(line), fp) != NULL) {
         char *eq;

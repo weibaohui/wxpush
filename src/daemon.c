@@ -84,6 +84,12 @@ int wx_ilink_daemon(WxConf *c, long poll_timeout_ms)
             fprintf(stderr, "错误：%s，请重新运行 wxpush login\n", err);
             return WX_ILINK_TOKEN_EXPIRED;
         }
+        if (rc == WX_ILINK_LOCK_TIMEOUT) {
+            fprintf(stderr, "提示：%s，稍后重试\n", err);
+            failures = 0;
+            sleep_ms(retry_ms);
+            continue;
+        }
         if (rc == WX_ILINK_OK || rc == WX_ILINK_NO_MSG ||
             rc == WX_ILINK_TIMEOUT) {
             failures = 0;

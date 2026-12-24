@@ -82,7 +82,7 @@ iLink 协议不允许 bot 凭空主动推送：每条下行消息都必须携带
 - 网络 / HTTP / 业务错误（`ret != 0` 且非 `-14`）：连续第 1~2 次失败等
   2 秒重试，第 3 次失败等 30 秒退避并清零计数；
 - DNS 解析失败、连接失败与建连超时会打印明确的网络诊断和 curl 错误码；
-  只有已连上服务端后的等待超时才视为正常长轮询空响应；
+  只有请求体已发出后的等待超时才视为正常长轮询空响应；
 - 每次成功响应都会原子保存最新 `get_updates_buf`，恢复后日志会提示已继续
   长轮询；
 - `ret == -14`（`bot_token` 失效）打印提示重新运行 `wxpush login` 并以
@@ -91,8 +91,10 @@ iLink 协议不允许 bot 凭空主动推送：每条下行消息都必须携带
 `daemon` 与 `send` 通过配置文件共享会话状态：`getupdates` 使用独立锁
 文件串行化，每次轮询前重新读取最新状态，每次成功后写回游标与
 `context_token`；`send` 每次发送前也会重新读取 daemon 刚写回的凭据，避免
-长期运行的 daemon 与 CLI 使用不同快照。`context_token` 由服务端按时间限制，
-建议约 100 秒内使用；`status` 会标出已经陈旧的凭据。
+长期运行的 daemon 与 CLI 使用不同快照。等待锁的时间计入 bind/send 的总超时
+预算；`login` 同样在配置锁内合并最新游标，避免覆盖并发会话状态。若轮询已
+取得凭据但暂时无法落盘，本次 `send` 仍使用内存中的新凭据。`context_token`
+由服务端按时间限制，建议约 100 秒内使用；`status` 会标出已经陈旧的凭据。
 
 ## 命令
 
@@ -256,13 +258,15 @@ make clean
 二维码字符与行宽；daemon 的连续空响应无等待、客户端超时立即重发且无警告、
 `longpolling_timeout_ms` 更新超时、失败重试与退避、`-14` 退出、收到消息后
 写入 `context_token`、空响应也落盘游标、daemon 长时间运行后 send 采用最新
-凭据、daemon 与 send 并发时串行刷新。真实扫码不参与自动化测试。
+凭据、daemon 与 send 并发时串行刷新、等待锁受总窗口约束、daemon 刷新后
+send 的轮询为空仍使用共享新凭据重试、login 合并并发配置、未落盘凭据发送、
+未来时间戳诊断。真实扫码不参与自动化测试。
 
 ## 代码结构
 
 ```
 src/main.c            CLI 解析与命令分发
-src/conf.c conf.h     配置读写（0600、原子替换）
+src/conf.c conf.h     配置读写、配置锁与登录/轮询提交协调（0600、原子替换）
 src/http.c http.h     libcurl 封装（毫秒超时、超时标志），错误透出 HTTP code + body 前 200 字节
 src/ilink.c ilink.h   协议请求层、getupdates、sendmessage
 src/wait.c            bind / send 共用的总等待窗口循环长轮询

@@ -162,18 +162,23 @@ static int do_request(const char *method, const char *url,
 
     rc = curl_easy_perform(curl);
     if (rc != CURLE_OK) {
-        double pretransfer_time = 0.0;
+        double uploaded = 0.0;
 
         set_err(out, curl_easy_strerror(rc));
         out->transport_code = (int)rc;
         if (rc == CURLE_OPERATION_TIMEDOUT) {
+            size_t upload_len =
+                (body != NULL && strcmp(method, "POST") == 0)
+                    ? strlen(body)
+                    : 0;
+
             /*
-             * 只有已经连上服务端后的超时才是正常长轮询空响应；
-             * DNS / TCP 建连阶段的超时必须作为网络错误暴露出来。
+             * 只有请求体已经完整发出后的超时才是正常长轮询空响应；
+             * DNS、建连或 TLS 协商阶段的超时必须作为网络错误暴露出来。
              */
-            curl_easy_getinfo(curl, CURLINFO_PRETRANSFER_TIME,
-                              &pretransfer_time);
-            out->timed_out = pretransfer_time > 0.0 ? 1 : 0;
+            curl_easy_getinfo(curl, CURLINFO_SIZE_UPLOAD, &uploaded);
+            out->timed_out =
+                upload_len > 0 && uploaded >= (double)upload_len ? 1 : 0;
         }
     }
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &out->status);

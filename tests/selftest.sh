@@ -447,6 +447,37 @@ sys.exit(0 if got == want else 1)
 '
 stop_mock
 
+echo "== 5c. ret=-2：给出会话凭据与刷新诊断 =="
+start_mock empty prepare
+export WXPUSH_CONF_DIR="$WORK/c5c"
+write_conf "$WXPUSH_CONF_DIR" seed-token stale-token wxid_user_1
+OLD_AT=$((($(date +%s) - 200) * 1000))
+grep -v '^ilink.context_token_at=' "$WXPUSH_CONF_DIR/conf.ini" \
+    >"$WXPUSH_CONF_DIR/conf.ini.new"
+printf 'ilink.context_token_at=%s\n' "$OLD_AT" \
+    >>"$WXPUSH_CONF_DIR/conf.ini.new"
+mv "$WXPUSH_CONF_DIR/conf.ini.new" "$WXPUSH_CONF_DIR/conf.ini"
+run send "diagnose me"
+assert_rc_nonzero "-2 时退出码非 0"
+assert_err_has "prepare failed" "-2 时保留服务端 errmsg"
+assert_err_has "context_token 缺失或已过期" "-2 时说明凭据含义"
+assert_err_has "秒前刷新" "-2 时显示凭据年龄"
+assert_err_has "没有收到可用消息" "-2 时说明刷新结果"
+check_log "-2 时发送一次并尝试刷新一次" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+s = [e for e in es if e["path"].endswith("/sendmessage")]
+u = [e for e in es if e["path"].endswith("/getupdates")]
+if len(s) == 1 and len(u) == 1:
+    sys.exit(0)
+print(f"send={len(s)} updates={len(u)}", file=sys.stderr)
+sys.exit(1)
+'
+run status
+assert_rc 0 "status 正常输出"
+assert_out_has "可能已过期" "status 标出陈旧会话凭据"
+stop_mock
+
 echo "== 6. 无 context_token 且窗口内无消息：反复等待后提示去微信发消息 =="
 SCRIPT_6="$WORK/script_6.json"
 cat >"$SCRIPT_6" <<'EOF'
@@ -601,6 +632,78 @@ check_updates "连续发出两次空响应请求" 2 100
 stop_daemon
 check_gap 0 1 "两次空响应请求间隔 < 0.5s（无 sleep）" 0 0.5
 assert_derr_no_err "空响应不打印警告"
+assert_conf "ilink.get_updates_buf=buf-a" "空响应游标写入共享配置"
+stop_mock
+
+echo "== 12a2. daemon 后 send：使用 daemon 刷新的最新凭据 =="
+SCRIPT_H="$WORK/script_h.json"
+cat >"$SCRIPT_H" <<'EOF'
+[
+  {"json": {"ret": 0, "get_updates_buf": "buf-h1", "msgs": [
+    {"message_type": 1, "from_user_id": "wxid_user_1",
+     "context_token": "ctx-token-h1", "item_list": []}
+  ]}},
+  {"json": {"ret": 0, "get_updates_buf": "buf-h2", "msgs": [
+    {"message_type": 1, "from_user_id": "wxid_user_1",
+     "context_token": "ctx-token-h2", "item_list": []}
+  ]}},
+  {"json": {"ret": 0, "get_updates_buf": "buf-h3", "msgs": [
+    {"message_type": 1, "from_user_id": "wxid_user_1",
+     "context_token": "ctx-token-h3", "item_list": []}
+  ]}},
+  {"delay_ms": 3000, "json": {"ret": 0, "msgs": []}}
+]
+EOF
+start_mock script ok confirmed "$SCRIPT_H"
+export WXPUSH_CONF_DIR="$WORK/c12h"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-token-old wxid_user_1
+start_daemon --poll-timeout 5
+check_updates "daemon 连续处理多条消息" 4 120
+stop_daemon
+assert_conf "ilink.context_token=ctx-token-h3" "daemon 保存最新 context_token"
+assert_conf "ilink.get_updates_buf=buf-h3" "daemon 保存最新游标"
+run send "daemon handoff"
+assert_rc 0 "daemon 运行后 send 成功"
+check_log "send 使用 daemon 的最新 context_token" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+s = [e for e in es if e["path"].endswith("/sendmessage")]
+sys.exit(0 if len(s) == 1 and s[0]["body"]["msg"]["context_token"] == "ctx-token-h3" else 1)
+'
+stop_mock
+
+echo "== 12a3. daemon 与 send 并发：共享游标并刷新重发 =="
+SCRIPT_I="$WORK/script_i.json"
+cat >"$SCRIPT_I" <<'EOF'
+[
+  {"delay_ms": 2000, "json": {"ret": 0,
+   "get_updates_buf": "buf-i-empty", "msgs": []}},
+  {"json": {"ret": 0, "get_updates_buf": "buf-i-live", "msgs": [
+    {"message_type": 1, "from_user_id": "wxid_user_1",
+     "context_token": "ctx-token-live", "item_list": []}
+  ]}}
+]
+EOF
+start_mock script fail-once confirmed "$SCRIPT_I"
+export WXPUSH_CONF_DIR="$WORK/c12i"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-token-old wxid_user_1
+start_daemon --poll-timeout 10
+check_updates "daemon 先开始长轮询" 1 100
+run send "concurrent refresh"
+assert_rc 0 "并发时 send 刷新后成功"
+assert_conf "ilink.context_token=ctx-token-live" "并发 send 使用共享凭据"
+run send "second while daemon runs"
+assert_rc 0 "daemon 运行时连续第二次发送成功"
+check_log "send 重试与连续发送均使用新 context_token" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+s = [e for e in es if e["path"].endswith("/sendmessage")]
+u = [e for e in es if e["path"].endswith("/getupdates")]
+ok = (len(s) == 3 and len(u) >= 2
+      and all(x["body"]["msg"]["context_token"] == "ctx-token-live" for x in s[-2:]))
+sys.exit(0 if ok else 1)
+'
+stop_daemon
 stop_mock
 
 echo "== 12b. daemon：客户端超时视为空响应，立即继续且不报错 =="
@@ -736,6 +839,37 @@ check_updates "环境变量超时后发出下一请求" 2 100
 stop_daemon
 check_gap 0 1 "通过环境变量设置约 1s 超时" 0.75 2.5
 assert_derr_no_err "环境变量超时不打印警告"
+stop_mock
+
+echo "== 12j. daemon：网络错误可诊断，恢复后继续长轮询 =="
+start_mock empty ok
+export WXPUSH_CONF_DIR="$WORK/c12j"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-token-1 wxid_user_1
+unset WXPUSH_ILINK_BASE
+grep -v '^ilink.base_url=' "$WXPUSH_CONF_DIR/conf.ini" \
+    >"$WXPUSH_CONF_DIR/conf.ini.new"
+printf 'ilink.base_url=http://127.0.0.1:1/\n' \
+    >>"$WXPUSH_CONF_DIR/conf.ini.new"
+mv "$WXPUSH_CONF_DIR/conf.ini.new" "$WXPUSH_CONF_DIR/conf.ini"
+export WXPUSH_RETRY_MS=100 WXPUSH_BACKOFF_MS=200
+start_daemon --poll-timeout 2
+for ((i = 0; i < 100; i++)); do
+    grep -qF "curl code=7" "$WORK/derr" && break
+    sleep 0.05
+done
+unset WXPUSH_RETRY_MS WXPUSH_BACKOFF_MS
+assert_derr_has "无法建立到服务端的连接" "连接失败给出可读诊断"
+assert_daemon_alive "连接失败后 daemon 继续重试"
+export WXPUSH_ILINK_BASE="http://127.0.0.1:$PORT"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-token-1 wxid_user_1
+unset WXPUSH_ILINK_BASE
+check_updates "服务端恢复后继续轮询" 1 100
+for ((i = 0; i < 100; i++)); do
+    grep -qF "已恢复" "$WORK/derr" && break
+    sleep 0.05
+done
+stop_daemon
+assert_derr_has "已恢复" "恢复后打印继续轮询提示"
 stop_mock
 
 echo

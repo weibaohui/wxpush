@@ -6,6 +6,7 @@
 /* 一次 HTTP 调用的结果 */
 typedef struct {
     long status;      /* HTTP 状态码，0 表示没拿到响应 */
+    int transport_code; /* libcurl CURLE_ 编码；0 表示没有传输错误 */
     char *body;       /* 响应正文（可能为 NULL），以 '\0' 结尾 */
     size_t body_len;  /* 正文实际长度 */
     char err[256];    /* 传输层错误描述（非空表示 curl 失败） */

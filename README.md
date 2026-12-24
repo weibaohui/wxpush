@@ -81,8 +81,18 @@ iLink 协议不允许 bot 凭空主动推送：每条下行消息都必须携带
 - 有消息或空响应后立即继续，无额外等待，并清零连续失败计数；
 - 网络 / HTTP / 业务错误（`ret != 0` 且非 `-14`）：连续第 1~2 次失败等
   2 秒重试，第 3 次失败等 30 秒退避并清零计数；
+- DNS 解析失败、连接失败与建连超时会打印明确的网络诊断和 curl 错误码；
+  只有已连上服务端后的等待超时才视为正常长轮询空响应；
+- 每次成功响应都会原子保存最新 `get_updates_buf`，恢复后日志会提示已继续
+  长轮询；
 - `ret == -14`（`bot_token` 失效）打印提示重新运行 `wxpush login` 并以
   非 0 退出码结束。
+
+`daemon` 与 `send` 通过配置文件共享会话状态：`getupdates` 使用独立锁
+文件串行化，每次轮询前重新读取最新状态，每次成功后写回游标与
+`context_token`；`send` 每次发送前也会重新读取 daemon 刚写回的凭据，避免
+长期运行的 daemon 与 CLI 使用不同快照。`context_token` 由服务端按时间限制，
+建议约 100 秒内使用；`status` 会标出已经陈旧的凭据。
 
 ## 命令
 
@@ -202,6 +212,11 @@ launchctl load ~/Library/LaunchAgents/com.example.wxpush.daemon.plist
 - **`没有收到消息：请先在微信里给 ClawBot 发一条任意消息`**：
   缺少 `context_token`，这是协议限制，不是 bug。
 - **`ret=-3 errmsg=...` 之类**：业务失败，stderr 会原样打印 `ret` 与 `errmsg`。
+- **`ret=-2 errmsg=prepare failed`**：通常是 `context_token` 缺失或已过期。
+  stderr 会同时显示该凭据的刷新时间；`send` 会尝试刷新一次，若仍失败会提示
+  在微信里给 ClawBot 发一条新消息并检查 daemon 日志中的 DNS/网络错误。
+- **`网络错误：Couldn't resolve host name（curl code=6...）`**：DNS 解析失败。
+  检查网络、DNS 或 `ilink.base_url`；daemon 会自动重试，恢复后继续轮询。
 - **终端二维码显示错位**：换等宽字体；或 `wxpush login --png /tmp/qr.png`
   在 macOS 上导出 PNG 并自动打开。
 
@@ -235,11 +250,13 @@ make clean
 `context_token`/`from_user_id`/游标提取；bind 首次请求超时后下一轮成功、
 窗口内无消息退出的循环行为、普通错误后重试、`-14` 只请求一次；sendmessage
 逐字段校验；发送前不发 `getupdates`；首次发送失败后刷新并重发成功；连续失败
-透出 `ret`/`errmsg`；请求头与 `X-WECHAT-UIN`；`ret=-14` 不刷新、不重试；
+透出 `ret`/`errmsg`；`ret=-2` 的凭据年龄、刷新结果和状态提示；请求头与
+`X-WECHAT-UIN`；`ret=-14` 不刷新、不重试；
 无会话凭据时 send 走同一套等待循环；管道输入；未登录；4000 字节拆分；
 二维码字符与行宽；daemon 的连续空响应无等待、客户端超时立即重发且无警告、
 `longpolling_timeout_ms` 更新超时、失败重试与退避、`-14` 退出、收到消息后
-写入 `context_token`。真实扫码不参与自动化测试。
+写入 `context_token`、空响应也落盘游标、daemon 长时间运行后 send 采用最新
+凭据、daemon 与 send 并发时串行刷新。真实扫码不参与自动化测试。
 
 ## 代码结构
 

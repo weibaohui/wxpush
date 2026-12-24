@@ -107,8 +107,27 @@ static int post_message(WxConf *c, const char *body, char *err, size_t errlen)
     }
     if (ret != 0) {
         const char *emsg = jstr(yyjson_doc_get_root(doc), "errmsg");
-        snprintf(err, errlen, "发送失败：ret=%d errmsg=%s", ret,
-                 emsg != NULL ? emsg : "");
+        if (ret == -2) {
+            char age[48];
+            long long age_ms;
+
+            if (c->context_token_at > 0) {
+                age_ms = wx_now_ms() - c->context_token_at;
+                if (age_ms < 0) {
+                    age_ms = 0;
+                }
+                snprintf(age, sizeof(age), "%lld 秒前刷新", age_ms / 1000);
+            } else {
+                snprintf(age, sizeof(age), "%s", "刷新时间未知");
+            }
+            snprintf(err, errlen,
+                     "发送失败：ret=-2 errmsg=%s（通常是 context_token "
+                     "缺失或已过期；当前凭据%s）",
+                     emsg != NULL ? emsg : "", age);
+        } else {
+            snprintf(err, errlen, "发送失败：ret=%d errmsg=%s", ret,
+                     emsg != NULL ? emsg : "");
+        }
         yyjson_doc_free(doc);
         return POST_API_FAIL;
     }
@@ -116,12 +135,34 @@ static int post_message(WxConf *c, const char *body, char *err, size_t errlen)
     return POST_OK;
 }
 
+/* 发送前读取 daemon 刚写回的最新会话状态 */
+static int reload_shared_conf(WxConf *c)
+{
+    WxConf latest;
+
+    if (wx_conf_load(&latest) != 0) {
+        return -1;
+    }
+    if (latest.bot_token[0] == '\0' || latest.to_user_id[0] == '\0' ||
+        latest.context_token[0] == '\0') {
+        return -1;
+    }
+    *c = latest;
+    return 0;
+}
+
 /* 发送单条文本；业务失败时刷新 token 并重发一次 */
 int wx_ilink_send(WxConf *c, const char *text, char *err, size_t errlen)
 {
-    char *body = build_send_body(c, text);
+    char *body;
     int rc;
 
+    if (reload_shared_conf(c) != 0) {
+        snprintf(err, errlen,
+                 "缺少会话凭据：请先在微信里给 ClawBot 发一条消息");
+        return WX_ILINK_ERR;
+    }
+    body = build_send_body(c, text);
     if (body == NULL) {
         snprintf(err, errlen, "构造发送请求失败");
         return WX_ILINK_ERR;
@@ -149,7 +190,18 @@ int wx_ilink_send(WxConf *c, const char *text, char *err, size_t errlen)
             return WX_ILINK_TOKEN_EXPIRED;
         }
         if (rrc != WX_ILINK_OK || !got) {
-            return WX_ILINK_ERR; /* 刷新不到消息，保留首次错误 */
+            if (strstr(err, "ret=-2") != NULL) {
+                size_t used = strlen(err);
+
+                if (used < errlen) {
+                    snprintf(err + used, errlen - used,
+                             "；刷新会话凭据失败：%s。请在微信里给 "
+                             "ClawBot 发一条消息，并检查 daemon 日志是否有 "
+                             "DNS/网络错误",
+                             rerr[0] != '\0' ? rerr : "没有收到可用消息");
+                }
+            }
+            return WX_ILINK_ERR;
         }
         body = build_send_body(c, text);
         if (body == NULL) {
@@ -163,6 +215,14 @@ int wx_ilink_send(WxConf *c, const char *text, char *err, size_t errlen)
         }
         if (rc == POST_TOKEN) {
             return WX_ILINK_TOKEN_EXPIRED;
+        }
+        if (rc == POST_API_FAIL && strstr(err, "ret=-2") != NULL) {
+            size_t used = strlen(err);
+
+            if (used < errlen) {
+                snprintf(err + used, errlen - used,
+                         "；刷新后仍失败，请在微信里给 ClawBot 发一条新消息");
+            }
         }
         return WX_ILINK_ERR;
     }

@@ -213,8 +213,16 @@ static int cmd_status(void)
                                                          : WXPUSH_CHANNEL_VERSION);
     printf("用户 wxid：%s\n", c.to_user_id[0] != '\0' ? c.to_user_id : "（未绑定）");
     if (c.context_token[0] != '\0') {
-        printf("会话凭据：已获取（%lld 秒前刷新）\n",
-               (wx_now_ms() - c.context_token_at) / 1000);
+        long long age = c.context_token_at > 0
+                            ? (wx_now_ms() - c.context_token_at) / 1000
+                            : -1;
+        if (age < 0) {
+            printf("会话凭据：已获取（刷新时间未知）\n");
+        } else if (age >= 100) {
+            printf("会话凭据：已获取（%lld 秒前刷新，可能已过期）\n", age);
+        } else {
+            printf("会话凭据：已获取（%lld 秒前刷新）\n", age);
+        }
     } else {
         printf("会话凭据：未获取（请先给 ClawBot 发一条消息）\n");
     }

@@ -30,7 +30,23 @@ int wx_http_check(const WxHttpResp *r, char *err, size_t errlen)
     size_t n;
 
     if (r->err[0] != '\0') {
-        snprintf(err, errlen, "网络错误：%s", r->err);
+        if (r->transport_code == CURLE_COULDNT_RESOLVE_HOST) {
+            snprintf(err, errlen,
+                     "网络错误：%s（curl code=%d；通常是 DNS、离线或 "
+                     "base_url 配置错误）",
+                     r->err, r->transport_code);
+        } else if (r->transport_code == CURLE_COULDNT_CONNECT) {
+            snprintf(err, errlen,
+                     "网络错误：%s（curl code=%d；无法建立到服务端的连接）",
+                     r->err, r->transport_code);
+        } else if (r->transport_code == CURLE_OPERATION_TIMEDOUT) {
+            snprintf(err, errlen,
+                     "网络错误：%s（curl code=%d；DNS 或连接服务端超时）",
+                     r->err, r->transport_code);
+        } else {
+            snprintf(err, errlen, "网络错误：%s（curl code=%d）", r->err,
+                     r->transport_code);
+        }
         return -1;
     }
     if (r->status < 200 || r->status >= 300) {
@@ -146,9 +162,18 @@ static int do_request(const char *method, const char *url,
 
     rc = curl_easy_perform(curl);
     if (rc != CURLE_OK) {
+        double pretransfer_time = 0.0;
+
         set_err(out, curl_easy_strerror(rc));
+        out->transport_code = (int)rc;
         if (rc == CURLE_OPERATION_TIMEDOUT) {
-            out->timed_out = 1;
+            /*
+             * 只有已经连上服务端后的超时才是正常长轮询空响应；
+             * DNS / TCP 建连阶段的超时必须作为网络错误暴露出来。
+             */
+            curl_easy_getinfo(curl, CURLINFO_PRETRANSFER_TIME,
+                              &pretransfer_time);
+            out->timed_out = pretransfer_time > 0.0 ? 1 : 0;
         }
     }
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &out->status);

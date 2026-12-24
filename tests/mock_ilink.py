@@ -10,8 +10,8 @@
                 script（按 MOCK_UPDATES_SCRIPT 的顺序逐次响应，之后重复最后一步）
   MOCK_UPDATES_SCRIPT  script 模式的 JSON 文件路径或 JSON 字符串，元素为
                 {"delay_ms": 可选延迟毫秒, "json": 响应对象, "status": 可选状态码}
-  MOCK_SEND     sendmessage 行为：ok（默认）/ error / expired / http500 /
-                fail-once（第一次返错，之后成功）
+  MOCK_SEND     sendmessage 行为：ok（默认）/ error / prepare / expired /
+                http500 / fail-once（第一次返错，之后成功）
   MOCK_QR       get_qrcode_status 行为：confirmed（默认）/ expired / wait
 """
 
@@ -205,6 +205,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json({"ret": 0})
             elif SEND_MODE == "error":
                 self._send_json({"ret": -3, "errmsg": "mock send failure"})
+            elif SEND_MODE == "prepare":
+                self._send_json({"ret": -2, "errmsg": "prepare failed"})
             elif SEND_MODE == "expired":
                 self._send_json({"ret": -14, "errmsg": "token expired"})
             elif SEND_MODE == "http500":

@@ -58,6 +58,7 @@ int wx_ilink_daemon(WxConf *c, long poll_timeout_ms)
     long retry_ms = env_ms("WXPUSH_RETRY_MS", DEFAULT_RETRY_MS);
     long backoff_ms = env_ms("WXPUSH_BACKOFF_MS", DEFAULT_BACKOFF_MS);
     int failures = 0;
+    int was_failure = 0;
 
     if (poll_timeout_ms <= 0) {
         poll_timeout_ms = env_ms("WXPUSH_POLL_TIMEOUT_MS",
@@ -90,10 +91,15 @@ int wx_ilink_daemon(WxConf *c, long poll_timeout_ms)
                 printf("已刷新 context_token（用户 %s）\n", c->to_user_id);
                 fflush(stdout);
             }
+            if (was_failure) {
+                fprintf(stderr, "网络或服务已恢复，继续长轮询\n");
+                was_failure = 0;
+            }
             continue;
         }
         fprintf(stderr, "警告：%s\n", err);
         failures++;
+        was_failure = 1;
         if (failures >= MAX_CONSECUTIVE_FAILURES) {
             sleep_ms(backoff_ms);
             failures = 0;

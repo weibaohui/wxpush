@@ -174,8 +174,11 @@ wxpush status                    登录状态、接口地址、配置路径
 wxpush daemon [--poll-timeout 35]
                                  常驻长轮询，只刷新 context_token（不发送消息）；
                                  --poll-timeout 为客户端长轮询超时秒数，默认 35
-wxpush help
+wxpush help [命令...]            显示顶层帮助或指定命令的帮助
 ```
+
+所有命令与子命令都支持 `-h` / `--help`（例如 `wxpush send --help`），
+帮助信息包含命令说明、用法、可用子命令、选项与示例。
 
 文本按纯文本发送（不解析 Markdown/HTML），上限 4000 字节（UTF-8 安全边界），
 超长会自动拆成多条依次发送。

@@ -1,5 +1,6 @@
 /*
- * main.c —— wxpush 命令行入口：参数解析与命令分发。
+ * main.c —— wxpush 命令行入口：命令元数据注册与具体命令处理。
+ * 通用命令/子命令分发、--help 与 usage 报错由 cli.c 统一实现；
  * 具体协议细节在 ilink.c / login.c / send.c 中实现。
  */
 #include <stdio.h>
@@ -7,6 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "cli.h"
 #include "conf.h"
 #include "ilink.h"
 #include "media.h"
@@ -15,38 +17,169 @@
 #include "util.h"
 
 #define EXIT_ERR 1
+#define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 
-static void usage(FILE *out)
-{
-    fprintf(out,
-            "wxpush —— 把提醒文字和媒体推送到个人微信（iLink / ClawBot）\n\n"
-            "用法：\n"
-            "  wxpush login [--png <path>]   扫码登录，保存 bot_token\n"
-            "  wxpush bind [--wait <秒>]     等待你给 ClawBot 发消息，抓取会话凭据；\n"
-            "                                --wait 为总等待窗口，默认 60 秒\n"
-            "  wxpush send [选项] [内容]     发送提醒；内容可来自参数或 stdin\n"
-            "  wxpush send -t \"标题\" \"内容\" 带一行标题发送\n"
-            "  wxpush send --image <path>    发送图片（jpg/jpeg/png/gif/webp/bmp）\n"
-            "  wxpush send --audio <path>    发送音频（作为可播放的音频文件附件）\n"
-            "  wxpush send --video <path>    发送视频（建议 H.264/AAC MP4）\n"
-            "  wxpush send --voice <path>    发送原生语音气泡（实验性；当前微信\n"
-            "                                客户端可能不显示第三方语音气泡）\n"
-            "                                --image/--audio/--video/--voice 可同时\n"
-            "                                附带 -t 或一段说明文字作为前置消息\n"
-            "  wxpush status                 查看登录与配置状态\n"
-            "  wxpush daemon [--poll-timeout 35]\n"
-            "                                常驻长轮询，持续刷新 context_token；\n"
-            "                                --poll-timeout 为客户端长轮询超时秒数\n"
-            "  wxpush qr \"文本\"              在终端预览二维码（调试用）\n"
-            "  wxpush help                   显示本帮助\n\n"
-            "示例：\n"
-            "  wxpush login\n"
-            "  echo \"该喝水了\" | wxpush send\n"
-            "  wxpush send -t \"提醒\" \"18:30 开会\"\n"
-            "  wxpush send --image /tmp/screenshot.png\n"
-            "  wxpush send -t \"语音简报\" --audio /tmp/brief.mp3\n"
-            "  wxpush send --video /tmp/clip.mp4\n");
-}
+static int cmd_login(const WxCliCommand *cmd, const char *path, int argc,
+                     char **argv);
+static int cmd_bind(const WxCliCommand *cmd, const char *path, int argc,
+                    char **argv);
+static int cmd_send(const WxCliCommand *cmd, const char *path, int argc,
+                    char **argv);
+static int cmd_status(const WxCliCommand *cmd, const char *path, int argc,
+                      char **argv);
+static int cmd_daemon(const WxCliCommand *cmd, const char *path, int argc,
+                      char **argv);
+static int cmd_qr(const WxCliCommand *cmd, const char *path, int argc,
+                  char **argv);
+static int cmd_help(const WxCliCommand *cmd, const char *path, int argc,
+                    char **argv);
+
+static const WxCliOption login_options[] = {
+    {"--png <path>", "额外导出二维码 PNG（仅 macOS，导出后自动打开）"},
+};
+static const char *const login_examples[] = {
+    "wxpush login",
+    "wxpush login --png /tmp/wxpush-qr.png",
+};
+
+static const WxCliOption bind_options[] = {
+    {"--wait <秒>",
+     "总等待窗口（默认 60 秒，也可用 WXPUSH_BIND_WAIT_MS 覆盖）"},
+};
+static const char *const bind_examples[] = {
+    "wxpush bind",
+    "wxpush bind --wait 120",
+};
+
+static const WxCliOption send_options[] = {
+    {"-t, --title <标题>", "带一行标题发送；标题与正文以换行分隔"},
+    {"--image <path>", "发送图片（jpg/jpeg/png/gif/webp/bmp）"},
+    {"--audio <path>", "发送音频（作为可播放的音频文件附件）"},
+    {"--video <path>", "发送视频（建议 H.264/AAC MP4）"},
+    {"--voice <path>", "发送原生语音气泡（实验性，当前微信客户端可能不显示）"},
+    {"--", "结束选项解析，之后的内容全部作为消息正文"},
+};
+static const char *const send_examples[] = {
+    "wxpush send \"18:30 开会\"",
+    "echo \"该喝水了\" | wxpush send",
+    "wxpush send -t \"提醒\" \"18:30 开会\"",
+    "wxpush send --image /tmp/screenshot.png",
+    "wxpush send -t \"语音简报\" --audio /tmp/brief.mp3",
+    "wxpush send --video /tmp/clip.mp4",
+};
+
+static const char *const status_examples[] = {
+    "wxpush status",
+};
+
+static const WxCliOption daemon_options[] = {
+    {"--poll-timeout <秒>",
+     "客户端长轮询超时秒数（默认 35，也可用 WXPUSH_POLL_TIMEOUT_MS 覆盖）"},
+};
+static const char *const daemon_examples[] = {
+    "wxpush daemon",
+    "wxpush daemon --poll-timeout 35",
+};
+
+static const WxCliOption qr_options[] = {
+    {"--", "结束选项解析，之后的文本按原样渲染"},
+};
+static const char *const qr_examples[] = {
+    "wxpush qr \"https://example.com\"",
+};
+
+static const char *const help_examples[] = {
+    "wxpush help",
+    "wxpush help send",
+};
+
+static const char *const root_examples[] = {
+    "wxpush login",
+    "wxpush bind --wait 120",
+    "wxpush send \"18:30 开会\"",
+    "echo \"该喝水了\" | wxpush send",
+    "wxpush send -t \"提醒\" \"18:30 开会\"",
+    "wxpush send --image /tmp/screenshot.png",
+    "wxpush send --video /tmp/clip.mp4",
+};
+
+static const WxCliCommand subcommands[] = {
+    {
+        .name = "login",
+        .summary = "扫码登录，保存 bot_token",
+        .usage = "[--png <path>]",
+        .options = login_options,
+        .option_count = ARRAY_LEN(login_options),
+        .examples = login_examples,
+        .example_count = ARRAY_LEN(login_examples),
+        .handler = cmd_login,
+    },
+    {
+        .name = "bind",
+        .summary = "等待给 ClawBot 发消息，抓取会话凭据",
+        .usage = "[--wait <秒>]",
+        .options = bind_options,
+        .option_count = ARRAY_LEN(bind_options),
+        .examples = bind_examples,
+        .example_count = ARRAY_LEN(bind_examples),
+        .handler = cmd_bind,
+    },
+    {
+        .name = "send",
+        .summary = "发送提醒；内容可来自参数、stdin 或媒体文件",
+        .usage = "[选项] [内容]",
+        .options = send_options,
+        .option_count = ARRAY_LEN(send_options),
+        .examples = send_examples,
+        .example_count = ARRAY_LEN(send_examples),
+        .handler = cmd_send,
+    },
+    {
+        .name = "status",
+        .summary = "查看登录与配置状态",
+        .examples = status_examples,
+        .example_count = ARRAY_LEN(status_examples),
+        .handler = cmd_status,
+    },
+    {
+        .name = "daemon",
+        .summary = "常驻长轮询，持续刷新 context_token（不发送消息）",
+        .usage = "[--poll-timeout <秒>]",
+        .options = daemon_options,
+        .option_count = ARRAY_LEN(daemon_options),
+        .examples = daemon_examples,
+        .example_count = ARRAY_LEN(daemon_examples),
+        .handler = cmd_daemon,
+    },
+    {
+        .name = "qr",
+        .summary = "在终端预览二维码（调试用）",
+        .usage = "<文本>",
+        .options = qr_options,
+        .option_count = ARRAY_LEN(qr_options),
+        .examples = qr_examples,
+        .example_count = ARRAY_LEN(qr_examples),
+        .handler = cmd_qr,
+    },
+    {
+        .name = "help",
+        .summary = "显示命令帮助；也可查看指定命令",
+        .usage = "[命令...]",
+        .examples = help_examples,
+        .example_count = ARRAY_LEN(help_examples),
+        .handler = cmd_help,
+    },
+};
+
+static const WxCliCommand root_command = {
+    .name = "wxpush",
+    .summary = "把提醒文字和媒体推送到个人微信（iLink / ClawBot）",
+    .usage = "<命令> [选项]",
+    .examples = root_examples,
+    .example_count = ARRAY_LEN(root_examples),
+    .subcommands = subcommands,
+    .subcommand_count = ARRAY_LEN(subcommands),
+};
 
 /* 检查登录态，未登录时打印统一提示 */
 static int require_login(const WxConf *c)
@@ -58,18 +191,22 @@ static int require_login(const WxConf *c)
     return 1;
 }
 
-static int cmd_login(int argc, char **argv)
+static int cmd_login(const WxCliCommand *cmd, const char *path, int argc,
+                     char **argv)
 {
     const char *png = NULL;
     WxConf c;
     int i;
 
     for (i = 0; i < argc; i++) {
-        if (strcmp(argv[i], "--png") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--png") == 0) {
+            if (i + 1 >= argc) {
+                return wx_cli_usage_error(cmd, path,
+                                          "参数 --png 缺少文件路径");
+            }
             png = argv[++i];
         } else {
-            fprintf(stderr, "未知参数：%s\n", argv[i]);
-            return EXIT_ERR;
+            return wx_cli_usage_error(cmd, path, "未知参数：%s", argv[i]);
         }
     }
     if (wx_conf_load(&c) != 0) {
@@ -79,7 +216,8 @@ static int cmd_login(int argc, char **argv)
     return wx_ilink_login(&c, png) == WX_ILINK_OK ? 0 : EXIT_ERR;
 }
 
-static int cmd_bind(int argc, char **argv)
+static int cmd_bind(const WxCliCommand *cmd, const char *path, int argc,
+                    char **argv)
 {
     long wait_ms = 0; /* 0 表示使用环境变量或默认 60 秒 */
     WxConf c;
@@ -89,17 +227,21 @@ static int cmd_bind(int argc, char **argv)
     int rc;
 
     for (i = 0; i < argc; i++) {
-        if (strcmp(argv[i], "--wait") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--wait") == 0) {
             char *end = NULL;
-            long sec = strtol(argv[++i], &end, 10);
+            long sec;
+
+            if (i + 1 >= argc) {
+                return wx_cli_usage_error(cmd, path, "参数 --wait 缺少秒数");
+            }
+            sec = strtol(argv[++i], &end, 10);
             if (end == argv[i] || *end != '\0' || sec <= 0 || sec > 86400) {
-                fprintf(stderr, "无效的 --wait：%s\n", argv[i]);
-                return EXIT_ERR;
+                return wx_cli_usage_error(cmd, path, "无效的 --wait：%s",
+                                          argv[i]);
             }
             wait_ms = sec * 1000L;
         } else {
-            fprintf(stderr, "未知参数：%s\n", argv[i]);
-            return EXIT_ERR;
+            return wx_cli_usage_error(cmd, path, "未知参数：%s", argv[i]);
         }
     }
     if (wx_conf_load(&c) != 0 || !require_login(&c)) {
@@ -154,7 +296,8 @@ static char *compose_text(const char *title, const char *text)
     return out;
 }
 
-static int cmd_send(int argc, char **argv)
+static int cmd_send(const WxCliCommand *cmd, const char *path, int argc,
+                    char **argv)
 {
     const char *title = NULL;
     const char *text = NULL;
@@ -174,8 +317,8 @@ static int cmd_send(int argc, char **argv)
     for (i = 0; i < argc; i++) {
         if (strcmp(argv[i], "-t") == 0 || strcmp(argv[i], "--title") == 0) {
             if (i + 1 >= argc) {
-                fprintf(stderr, "参数 %s 缺少标题内容\n", argv[i]);
-                return EXIT_ERR;
+                return wx_cli_usage_error(cmd, path, "参数 %s 缺少标题内容",
+                                          argv[i]);
             }
             title = argv[++i];
         } else if (strcmp(argv[i], "--image") == 0 ||
@@ -186,8 +329,8 @@ static int cmd_send(int argc, char **argv)
 
             media_count++;
             if (i + 1 >= argc) {
-                fprintf(stderr, "参数 %s 缺少文件路径\n", opt);
-                return EXIT_ERR;
+                return wx_cli_usage_error(cmd, path,
+                                          "参数 %s 缺少文件路径", opt);
             }
             if (strcmp(opt, "--image") == 0) {
                 image = argv[++i];
@@ -209,8 +352,7 @@ static int cmd_send(int argc, char **argv)
             }
             break;
         } else if (argv[i][0] == '-' && argv[i][1] == '-') {
-            fprintf(stderr, "未知参数：%s\n", argv[i]);
-            return EXIT_ERR;
+            return wx_cli_usage_error(cmd, path, "未知参数：%s", argv[i]);
         } else if (text == NULL) {
             text = argv[i];
         } else {
@@ -220,10 +362,10 @@ static int cmd_send(int argc, char **argv)
     }
 
     if (media_count > 1) {
-        fprintf(stderr,
-                "错误：一次只能发送一种媒体（--image/--audio/--video/--voice "
-                "只能选一个）\n");
-        return EXIT_ERR;
+        return wx_cli_usage_error(
+            cmd, path,
+            "错误：一次只能发送一种媒体"
+            "（--image/--audio/--video/--voice 只能选一个）");
     }
 
     if (wx_conf_load(&c) != 0) {
@@ -283,10 +425,10 @@ static int cmd_send(int argc, char **argv)
 
     if (text == NULL) {
         if (isatty(STDIN_FILENO)) {
-            fprintf(stderr,
-                    "缺少内容：wxpush send \"内容\"、echo ... | wxpush send，"
-                    "或使用 --image/--audio/--video <path>\n");
-            return EXIT_ERR;
+            return wx_cli_usage_error(
+                cmd, path,
+                "缺少内容：wxpush send \"内容\"、echo ... | wxpush send，"
+                "或使用 --image/--audio/--video <path>");
         }
         stdin_text = wx_read_stdin();
         if (stdin_text == NULL) {
@@ -317,10 +459,14 @@ static int cmd_send(int argc, char **argv)
     return rc;
 }
 
-static int cmd_status(void)
+static int cmd_status(const WxCliCommand *cmd, const char *path, int argc,
+                      char **argv)
 {
     WxConf c;
 
+    if (argc > 0) {
+        return wx_cli_usage_error(cmd, path, "未知参数：%s", argv[0]);
+    }
     if (wx_conf_load(&c) != 0) {
         fprintf(stderr, "错误：无法定位配置目录\n");
         return EXIT_ERR;
@@ -350,24 +496,31 @@ static int cmd_status(void)
     return 0;
 }
 
-static int cmd_daemon(int argc, char **argv)
+static int cmd_daemon(const WxCliCommand *cmd, const char *path, int argc,
+                      char **argv)
 {
     long poll_ms = 0; /* 0 表示使用环境变量或默认 35 秒 */
     WxConf c;
     int i;
 
     for (i = 0; i < argc; i++) {
-        if (strcmp(argv[i], "--poll-timeout") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--poll-timeout") == 0) {
             char *end = NULL;
-            long sec = strtol(argv[++i], &end, 10);
+            long sec;
+
+            if (i + 1 >= argc) {
+                return wx_cli_usage_error(cmd, path,
+                                          "参数 --poll-timeout 缺少秒数");
+            }
+            sec = strtol(argv[++i], &end, 10);
             if (end == argv[i] || *end != '\0' || sec <= 0 || sec > 86400) {
-                fprintf(stderr, "无效的 --poll-timeout：%s\n", argv[i]);
-                return EXIT_ERR;
+                return wx_cli_usage_error(cmd, path,
+                                          "无效的 --poll-timeout：%s",
+                                          argv[i]);
             }
             poll_ms = sec * 1000L;
         } else {
-            fprintf(stderr, "未知参数：%s\n", argv[i]);
-            return EXIT_ERR;
+            return wx_cli_usage_error(cmd, path, "未知参数：%s", argv[i]);
         }
     }
     if (wx_conf_load(&c) != 0 || !require_login(&c)) {
@@ -376,45 +529,47 @@ static int cmd_daemon(int argc, char **argv)
     return wx_ilink_daemon(&c, poll_ms) == WX_ILINK_OK ? 0 : EXIT_ERR;
 }
 
+static int cmd_qr(const WxCliCommand *cmd, const char *path, int argc,
+                  char **argv)
+{
+    const char *text = NULL;
+    int i;
+
+    for (i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0) {
+            i += 1;
+            while (i < argc) {
+                if (text == NULL) {
+                    text = argv[i];
+                } else {
+                    return wx_cli_usage_error(cmd, path, "未知参数：%s",
+                                              argv[i]);
+                }
+                i += 1;
+            }
+            break;
+        }
+        if (text == NULL) {
+            text = argv[i];
+        } else {
+            return wx_cli_usage_error(cmd, path, "未知参数：%s", argv[i]);
+        }
+    }
+    if (text == NULL) {
+        return wx_cli_usage_error(cmd, path, "缺少二维码文本");
+    }
+    return wx_qr_render(text, stdout) == 0 ? 0 : EXIT_ERR;
+}
+
+static int cmd_help(const WxCliCommand *cmd, const char *path, int argc,
+                    char **argv)
+{
+    (void)cmd;
+    (void)path;
+    return wx_cli_help_path(&root_command, argc, argv);
+}
+
 int main(int argc, char **argv)
 {
-    const char *cmd;
-
-    if (argc < 2) {
-        usage(stderr);
-        return EXIT_ERR;
-    }
-    cmd = argv[1];
-
-    if (strcmp(cmd, "help") == 0 || strcmp(cmd, "-h") == 0 ||
-        strcmp(cmd, "--help") == 0) {
-        usage(stdout);
-        return 0;
-    }
-    if (strcmp(cmd, "login") == 0) {
-        return cmd_login(argc - 2, argv + 2);
-    }
-    if (strcmp(cmd, "bind") == 0) {
-        return cmd_bind(argc - 2, argv + 2);
-    }
-    if (strcmp(cmd, "send") == 0) {
-        return cmd_send(argc - 2, argv + 2);
-    }
-    if (strcmp(cmd, "status") == 0) {
-        return cmd_status();
-    }
-    if (strcmp(cmd, "daemon") == 0) {
-        return cmd_daemon(argc - 2, argv + 2);
-    }
-    if (strcmp(cmd, "qr") == 0) {
-        if (argc < 3) {
-            fprintf(stderr, "用法：wxpush qr \"文本\"\n");
-            return EXIT_ERR;
-        }
-        return wx_qr_render(argv[2], stdout) == 0 ? 0 : EXIT_ERR;
-    }
-
-    fprintf(stderr, "未知命令：%s\n\n", cmd);
-    usage(stderr);
-    return EXIT_ERR;
+    return wx_cli_run(&root_command, argc - 1, argv + 1);
 }

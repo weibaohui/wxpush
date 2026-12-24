@@ -9,6 +9,7 @@
  */
 #include "ilink.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -218,12 +219,13 @@ static long json_longpoll_timeout_ms(yyjson_val *root)
 int wx_ilink_poll(WxConf *c, long timeout_ms, int *got, long *next_poll_ms,
                   char *err, size_t errlen)
 {
-    const char *ver = c->channel_version[0] != '\0' ? c->channel_version
-                                                    : WXPUSH_CHANNEL_VERSION;
-    yyjson_mut_doc *md = yyjson_mut_doc_new(NULL);
-    yyjson_mut_val *root = yyjson_mut_obj(md);
-    yyjson_mut_val *base_info = yyjson_mut_obj(md);
+    const char *ver;
+    yyjson_mut_doc *md;
+    yyjson_mut_val *root;
+    yyjson_mut_val *base_info;
     yyjson_doc *doc = NULL;
+    WxConf shared;
+    int lock_fd = -1;
     char *body;
     const char *buf;
     int ret;
@@ -233,6 +235,44 @@ int wx_ilink_poll(WxConf *c, long timeout_ms, int *got, long *next_poll_ms,
     if (next_poll_ms != NULL) {
         *next_poll_ms = 0;
     }
+    *got = 0;
+
+    {
+        long long started = wx_now_ms();
+        int lock_rc = wx_conf_lock(c->path, timeout_ms > 0 ? timeout_ms : 0,
+                                   &lock_fd);
+
+        if (lock_rc == 1) {
+            snprintf(err, errlen, "等待会话锁超时");
+            return WX_ILINK_LOCK_TIMEOUT;
+        }
+        if (lock_rc != 0) {
+            snprintf(err, errlen, "无法锁定会话状态：%s", strerror(errno));
+            return WX_ILINK_ERR;
+        }
+        timeout_ms -= (long)(wx_now_ms() - started);
+        if (timeout_ms <= 0) {
+            wx_conf_unlock(&lock_fd);
+            snprintf(err, errlen, "等待会话锁超时");
+            return WX_ILINK_LOCK_TIMEOUT;
+        }
+    }
+    if (wx_conf_load(&shared) != 0 ||
+        (shared.bot_token[0] == '\0' && c->bot_token[0] != '\0')) {
+        shared = *c;
+    }
+    *c = shared;
+    ver = c->channel_version[0] != '\0' ? c->channel_version
+                                        : WXPUSH_CHANNEL_VERSION;
+
+    md = yyjson_mut_doc_new(NULL);
+    if (md == NULL) {
+        snprintf(err, errlen, "内存不足，无法构造请求");
+        wx_conf_unlock(&lock_fd);
+        return WX_ILINK_ERR;
+    }
+    root = yyjson_mut_obj(md);
+    base_info = yyjson_mut_obj(md);
     yyjson_mut_doc_set_root(md, root);
     yyjson_mut_obj_add_str(md, root, "get_updates_buf", c->get_updates_buf);
     yyjson_mut_obj_add_val(md, root, "base_info", base_info);
@@ -241,13 +281,14 @@ int wx_ilink_poll(WxConf *c, long timeout_ms, int *got, long *next_poll_ms,
     yyjson_mut_doc_free(md);
     if (body == NULL) {
         snprintf(err, errlen, "构造请求失败");
+        wx_conf_unlock(&lock_fd);
         return WX_ILINK_ERR;
     }
 
-    *got = 0;
     if (api_call(c, c->base_url, "POST", "ilink/bot/getupdates", body,
                  timeout_ms, &doc, &timed_out, err, errlen) != 0) {
         free(body);
+        wx_conf_unlock(&lock_fd);
         return timed_out ? WX_ILINK_TIMEOUT : WX_ILINK_ERR;
     }
     free(body);
@@ -259,12 +300,14 @@ int wx_ilink_poll(WxConf *c, long timeout_ms, int *got, long *next_poll_ms,
     if (ret == -14) {
         snprintf(err, errlen, "bot_token 已失效（ret=-14）");
         yyjson_doc_free(doc);
+        wx_conf_unlock(&lock_fd);
         return WX_ILINK_TOKEN_EXPIRED;
     }
     if (ret != 0) {
         snprintf(err, errlen, "getupdates 失败：ret=%d errmsg=%s", ret,
                  json_errmsg(doc));
         yyjson_doc_free(doc);
+        wx_conf_unlock(&lock_fd);
         return WX_ILINK_ERR;
     }
 
@@ -275,9 +318,13 @@ int wx_ilink_poll(WxConf *c, long timeout_ms, int *got, long *next_poll_ms,
     found = take_message(c, yyjson_doc_get_root(doc));
     yyjson_doc_free(doc);
 
+    if (wx_conf_save(c) != 0) {
+        fprintf(stderr, "警告：无法保存会话游标\n");
+    }
+    wx_conf_unlock(&lock_fd);
+
     if (found) {
         *got = 1;
-        wx_conf_save(c);
         return WX_ILINK_OK;
     }
     return WX_ILINK_NO_MSG;

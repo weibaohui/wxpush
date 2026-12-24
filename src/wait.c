@@ -7,6 +7,7 @@
  *   - 单次长轮询默认 35 秒，并跟随响应里的 longpolling_timeout_ms；
  *   - 单次请求超时不超过窗口剩余时间；
  *   - 客户端超时（WX_ILINK_TIMEOUT）视为正常空响应：不报错，立即下一轮；
+ *   - 等待轮询锁也受窗口剩余时间约束；
  *   - 普通错误等 2 秒重试（不因一次网络抖动直接失败），连续失败同样处理；
  *   - ret == -14 立即返回，由调用方提示重新 login；
  *   - 窗口结束仍无消息返回 WX_ILINK_NO_MSG，由调用方给出提示。
@@ -101,7 +102,7 @@ int wx_ilink_bind(WxConf *c, long window_ms, int *got, char *err,
             return rc;
         }
         if (rc == WX_ILINK_TIMEOUT || rc == WX_ILINK_OK ||
-            rc == WX_ILINK_NO_MSG) {
+            rc == WX_ILINK_NO_MSG || rc == WX_ILINK_LOCK_TIMEOUT) {
             failures = 0;
             continue; /* 客户端超时 = 正常空响应，立即下一轮 */
         }

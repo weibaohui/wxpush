@@ -10,12 +10,14 @@ endif
 SRC = \
 	src/main.c \
 	src/conf.c \
+	src/crypto.c \
 	src/http.c \
 	src/ilink.c \
 	src/wait.c \
 	src/daemon.c \
 	src/login.c \
 	src/send.c \
+	src/media.c \
 	src/qr.c \
 	src/util.c \
 	src/third_party/yyjson/yyjson.c \

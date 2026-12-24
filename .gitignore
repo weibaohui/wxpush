@@ -2,3 +2,6 @@
 wxpush
 tests/*.log
 tests/.mock/
+__pycache__/
+*.pyc
+*.dSYM/

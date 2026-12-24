@@ -91,6 +91,85 @@ static void set_err(WxHttpResp *out, const char *msg)
     snprintf(out->err, sizeof(out->err), "%s", msg != NULL ? msg : "未知错误");
 }
 
+/* 大小写无关地判断 header 是否以 name 开头（name 含冒号） */
+static int header_matches(const char *line, size_t len, const char *name)
+{
+    size_t n = strlen(name);
+    size_t i;
+
+    if (len < n) {
+        return 0;
+    }
+    for (i = 0; i < n; i++) {
+        char a = line[i];
+        char b = name[i];
+
+        if (a >= 'A' && a <= 'Z') {
+            a = (char)(a - 'A' + 'a');
+        }
+        if (b >= 'A' && b <= 'Z') {
+            b = (char)(b - 'A' + 'a');
+        }
+        if (a != b) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* 去掉值两端的空白与行尾 CRLF */
+static void header_trim_value(char *dst, size_t cap, const char *src,
+                              size_t len)
+{
+    size_t start = 0;
+    size_t end = len;
+
+    while (start < end && (src[start] == ' ' || src[start] == '\t')) {
+        start++;
+    }
+    while (end > start &&
+           (src[end - 1] == '\r' || src[end - 1] == '\n' ||
+            src[end - 1] == ' ' || src[end - 1] == '\t')) {
+        end--;
+    }
+    if (cap == 0) {
+        return;
+    }
+    if (end - start >= cap) {
+        end = start + cap - 1;
+    }
+    if (end > start) {
+        memcpy(dst, src + start, end - start);
+    }
+    dst[end - start] = '\0';
+}
+
+/* libcurl 响应头回调：只抓取 CDN 上传需要的两个头 */
+static size_t header_cb(char *buffer, size_t size, size_t nitems, void *ud)
+{
+    WxHttpResp *out = (WxHttpResp *)ud;
+    size_t len = size * nitems;
+    const char *p = buffer;
+
+    if (out == NULL || len == 0) {
+        return len;
+    }
+    if (header_matches(p, len, "x-encrypted-param:")) {
+        header_trim_value(out->x_encrypted_param,
+                          sizeof(out->x_encrypted_param),
+                          p + strlen("x-encrypted-param:"),
+                          len - strlen("x-encrypted-param:"));
+        return len;
+    }
+    if (header_matches(p, len, "x-error-message:")) {
+        header_trim_value(out->x_error_message, sizeof(out->x_error_message),
+                          p + strlen("x-error-message:"),
+                          len - strlen("x-error-message:"));
+        return len;
+    }
+    return len;
+}
+
 /* 构造 curl_slist，调用方负责释放 */
 static struct curl_slist *make_headers(const char *const *headers)
 {
@@ -111,8 +190,8 @@ static struct curl_slist *make_headers(const char *const *headers)
  * 返回值同头文件说明。
  */
 static int do_request(const char *method, const char *url,
-                      const char *const *headers, const char *body,
-                      long timeout_ms, WxHttpResp *out)
+                      const char *const *headers, const void *body,
+                      size_t body_len, long timeout_ms, WxHttpResp *out)
 {
     static int curl_inited = 0;
     CURL *curl;
@@ -142,10 +221,14 @@ static int do_request(const char *method, const char *url,
     list = make_headers(headers);
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS,
+                     timeout_ms > 0 && timeout_ms < 10000 ? timeout_ms
+                                                          : 10000L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeout_ms);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buf);
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, out);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "wxpush/1.0");
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list);
     /* 微信网关有时返回 gzip，交给 curl 自动解压 */
@@ -153,9 +236,10 @@ static int do_request(const char *method, const char *url,
 
     if (strcmp(method, "POST") == 0) {
         curl_easy_setopt(curl, CURLOPT_POST, 1L);
-        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body != NULL ? body : "");
-        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE,
-                         (long)(body != NULL ? strlen(body) : 0));
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS,
+                         body != NULL ? body : (const void *)"");
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE,
+                         (curl_off_t)body_len);
     } else {
         curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
     }
@@ -167,18 +251,13 @@ static int do_request(const char *method, const char *url,
         set_err(out, curl_easy_strerror(rc));
         out->transport_code = (int)rc;
         if (rc == CURLE_OPERATION_TIMEDOUT) {
-            size_t upload_len =
-                (body != NULL && strcmp(method, "POST") == 0)
-                    ? strlen(body)
-                    : 0;
-
             /*
              * 只有请求体已经完整发出后的超时才是正常长轮询空响应；
              * DNS、建连或 TLS 协商阶段的超时必须作为网络错误暴露出来。
              */
             curl_easy_getinfo(curl, CURLINFO_SIZE_UPLOAD, &uploaded);
             out->timed_out =
-                upload_len > 0 && uploaded >= (double)upload_len ? 1 : 0;
+                body_len > 0 && uploaded >= (double)body_len ? 1 : 0;
         }
     }
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &out->status);
@@ -194,11 +273,19 @@ static int do_request(const char *method, const char *url,
 int wx_http_get(const char *url, const char *const *headers, long timeout_ms,
                 WxHttpResp *out)
 {
-    return do_request("GET", url, headers, NULL, timeout_ms, out);
+    return do_request("GET", url, headers, NULL, 0, timeout_ms, out);
 }
 
 int wx_http_post_json(const char *url, const char *const *headers,
                       const char *body, long timeout_ms, WxHttpResp *out)
 {
-    return do_request("POST", url, headers, body, timeout_ms, out);
+    return do_request("POST", url, headers, body,
+                      body != NULL ? strlen(body) : 0, timeout_ms, out);
+}
+
+int wx_http_post_bytes(const char *url, const char *const *headers,
+                       const void *data, size_t len, long timeout_ms,
+                       WxHttpResp *out)
+{
+    return do_request("POST", url, headers, data, len, timeout_ms, out);
 }

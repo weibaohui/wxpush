@@ -11,13 +11,21 @@
   MOCK_UPDATES_SCRIPT  script 模式的 JSON 文件路径或 JSON 字符串，元素为
                 {"delay_ms": 可选延迟毫秒, "json": 响应对象, "status": 可选状态码}
   MOCK_SEND     sendmessage 行为：ok（默认）/ error / prepare / expired /
-                http500 / fail-once（第一次返错，之后成功）
+                http500 / fail-once（第一次返错，之后成功）/
+                fail-once-media / prepare-once / prepare-once-media /
+                no-message-id / empty / errcode
   MOCK_SEND_WAIT_UPDATES  fail-once 首次失败前等待的 getupdates 序号（可选）
   MOCK_QR       get_qrcode_status 行为：confirmed（默认）/ expired / wait
+  MOCK_UPLOAD   getuploadurl 行为：full_url（默认）/ upload_param / no_url /
+                error / errcode / expired / http500 / http500-once /
+                timeout-once
+  MOCK_CDN      CDN /c2c/upload 行为：ok（默认）/ fail-once / fail-twice /
+                error500 / client400 / missing-header / timeout-once / slow
 """
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import sys
@@ -31,9 +39,14 @@ UPDATES_MODE = os.environ.get("MOCK_UPDATES", "message")
 SEND_MODE = os.environ.get("MOCK_SEND", "ok")
 SEND_WAIT_UPDATES = int(os.environ.get("MOCK_SEND_WAIT_UPDATES", "0"))
 QR_MODE = os.environ.get("MOCK_QR", "confirmed")
+UPLOAD_MODE = os.environ.get("MOCK_UPLOAD", "full_url")
+CDN_MODE = os.environ.get("MOCK_CDN", "ok")
 
 LOG_LOCK = threading.Lock()
 SEND_COUNT = 0
+MEDIA_SEND_COUNT = 0
+UPLOAD_COUNT = 0
+CDN_COUNT = 0
 UPDATES_INDEX = 0
 
 
@@ -59,17 +72,26 @@ class Handler(BaseHTTPRequestHandler):
     def _record(self, body_bytes):
         try:
             body = json.loads(body_bytes.decode("utf-8")) if body_bytes else None
+            is_json = True
         except (ValueError, UnicodeDecodeError):
             body = body_bytes.decode("utf-8", "replace")
+            is_json = False
         entry = {
             "ts": time.time(),
             "method": self.command,
             "path": urlparse(self.path).path,
+            "raw_query": urlparse(self.path).query,
             "query": parse_qs(urlparse(self.path).query),
             "headers": {k.lower(): v for k, v in self.headers.items()},
-            "body": body,
             "uin_decoded": self._decode_uin(),
         }
+        if is_json:
+            entry["body"] = body
+        elif body_bytes:
+            entry["body_size"] = len(body_bytes)
+            entry["body_sha256"] = hashlib.sha256(body_bytes).hexdigest()
+            if len(body_bytes) <= 4 * 1024 * 1024:
+                entry["body_b64"] = base64.b64encode(body_bytes).decode("ascii")
         with LOG_LOCK:
             with open(LOG_PATH, "a", encoding="utf-8") as fp:
                 fp.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -83,24 +105,40 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeDecodeError):
             return None
 
-    def _send_json(self, payload, status=200):
+    def _send_json(self, payload, status=200, extra_headers=None):
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
+            for key, value in (extra_headers or {}).items():
+                self.send_header(key, value)
             self.end_headers()
             self.wfile.write(data)
         except (BrokenPipeError, ConnectionResetError):
             pass  # 客户端超时后已断开
 
-    def _send_raw(self, data, status=500):
+    def _send_raw(self, data, status=500, extra_headers=None):
+        if isinstance(data, str):
+            data = data.encode("utf-8")
         try:
             self.send_response(status)
             self.send_header("Content-Type", "text/plain")
             self.send_header("Content-Length", str(len(data)))
+            for key, value in (extra_headers or {}).items():
+                self.send_header(key, value)
             self.end_headers()
             self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _send_empty(self, status=200, extra_headers=None):
+        try:
+            self.send_response(status)
+            self.send_header("Content-Length", "0")
+            for key, value in (extra_headers or {}).items():
+                self.send_header(key, value)
+            self.end_headers()
         except (BrokenPipeError, ConnectionResetError):
             pass
 
@@ -152,7 +190,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json({"error": "unknown endpoint"}, status=404)
 
     def do_POST(self):
-        global SEND_COUNT
+        global SEND_COUNT, MEDIA_SEND_COUNT, UPLOAD_COUNT, CDN_COUNT
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b""
         self._record(body)
@@ -196,22 +234,152 @@ class Handler(BaseHTTPRequestHandler):
                 )
             return
 
+        if path.endswith("/getuploadurl"):
+            try:
+                payload = json.loads(body.decode("utf-8")) if body else {}
+            except (ValueError, UnicodeDecodeError):
+                payload = {}
+            with LOG_LOCK:
+                UPLOAD_COUNT += 1
+                n = UPLOAD_COUNT
+            filekey = payload.get("filekey", "")
+            if UPLOAD_MODE == "http500":
+                self._send_raw(b"mock upload 500", status=500)
+            elif UPLOAD_MODE == "http500-once" and n == 1:
+                self._send_raw(b"mock upload 500", status=500)
+            elif UPLOAD_MODE == "timeout-once" and n == 1:
+                time.sleep(1.0)
+                port = self.server.server_address[1]
+                self._send_json(
+                    {
+                        "ret": 0,
+                        "upload_full_url": (
+                            f"http://127.0.0.1:{port}/c2c/upload"
+                            f"?encrypted_query_param=mock-upload-param-{n}"
+                            f"&filekey={filekey}"
+                        ),
+                    }
+                )
+            elif UPLOAD_MODE == "error":
+                self._send_json({"ret": -1, "errmsg": "mock upload rejected"})
+            elif UPLOAD_MODE == "errcode":
+                self._send_json(
+                    {"ret": 0, "errcode": -1, "errmsg": "mock errcode rejected"}
+                )
+            elif UPLOAD_MODE == "expired":
+                self._send_json({"ret": -14, "errmsg": "token expired"})
+            elif UPLOAD_MODE == "no_url":
+                self._send_json({"ret": 0})
+            elif UPLOAD_MODE == "upload_param":
+                self._send_json(
+                    {"ret": 0, "upload_param": "mock upload/param+=="}
+                )
+            else:
+                port = self.server.server_address[1]
+                self._send_json(
+                    {
+                        "ret": 0,
+                        "upload_full_url": (
+                            f"http://127.0.0.1:{port}/c2c/upload"
+                            f"?encrypted_query_param=mock-upload-param-{n}"
+                            f"&filekey={filekey}&taskid=mock-task"
+                        ),
+                    }
+                )
+            return
+
+        if path.endswith("/c2c/upload"):
+            with LOG_LOCK:
+                CDN_COUNT += 1
+                n = CDN_COUNT
+            if CDN_MODE == "client400":
+                self._send_raw(
+                    b"bad upload",
+                    status=400,
+                    extra_headers={"x-error-message": "mock bad upload"},
+                )
+            elif CDN_MODE == "error500":
+                self._send_raw(
+                    b"server down",
+                    status=500,
+                    extra_headers={"x-error-message": "mock cdn down"},
+                )
+            elif CDN_MODE in ("fail-once", "fail-twice") and (
+                n == 1 or (CDN_MODE == "fail-twice" and n == 2)
+            ):
+                self._send_raw(
+                    b"busy",
+                    status=500,
+                    extra_headers={"x-error-message": "mock cdn busy"},
+                )
+            elif CDN_MODE == "missing-header":
+                self._send_empty(status=200)
+            elif CDN_MODE == "timeout-once" and n == 1:
+                time.sleep(1.0)
+                self._send_empty(
+                    status=200,
+                    extra_headers={"x-encrypted-param": f"mock-download-param-{n}"},
+                )
+            elif CDN_MODE == "slow":
+                time.sleep(2.0)
+                self._send_empty(
+                    status=200,
+                    extra_headers={"x-encrypted-param": f"mock-download-param-{n}"},
+                )
+            else:
+                self._send_empty(
+                    status=200,
+                    extra_headers={"x-encrypted-param": f"mock-download-param-{n}"},
+                )
+            return
+
         if path.endswith("/sendmessage"):
-            if SEND_MODE == "fail-once":
+            try:
+                payload = json.loads(body.decode("utf-8")) if body else {}
+            except (ValueError, UnicodeDecodeError):
+                payload = {}
+            items = (payload.get("msg") or {}).get("item_list") or []
+            is_media = any(
+                isinstance(item, dict) and item.get("type") != 1
+                for item in items
+            )
+            first_fail = False
+            if SEND_MODE in ("fail-once", "fail-once-media"):
                 with LOG_LOCK:
-                    SEND_COUNT += 1
-                    first = SEND_COUNT == 1
-                if first:
-                    deadline = time.time() + 10
-                    while SEND_WAIT_UPDATES > 0 and time.time() < deadline:
-                        with LOG_LOCK:
-                            ready = UPDATES_INDEX >= SEND_WAIT_UPDATES
-                        if ready:
-                            break
-                        time.sleep(0.01)
-                    self._send_json({"ret": -3, "errmsg": "mock transient failure"})
+                    if SEND_MODE == "fail-once":
+                        SEND_COUNT += 1
+                        first_fail = SEND_COUNT == 1
+                    else:
+                        MEDIA_SEND_COUNT += 1
+                        first_fail = is_media and MEDIA_SEND_COUNT == 1
+                if first_fail:
+                    self._wait_updates()
+                    self._send_json(
+                        {"ret": -3, "errmsg": "mock transient failure"}
+                    )
                 else:
-                    self._send_json({"ret": 0})
+                    self._send_success()
+            elif SEND_MODE in ("prepare-once", "prepare-once-media"):
+                with LOG_LOCK:
+                    if SEND_MODE == "prepare-once":
+                        SEND_COUNT += 1
+                        first_fail = SEND_COUNT == 1
+                    else:
+                        MEDIA_SEND_COUNT += 1
+                        first_fail = is_media and MEDIA_SEND_COUNT == 1
+                if first_fail:
+                    self._wait_updates()
+                    self._send_json({"ret": -2, "errmsg": "prepare failed"})
+                else:
+                    self._send_success()
+            elif SEND_MODE == "no-message-id":
+                self._send_json({"ret": 0})
+            elif SEND_MODE == "empty":
+                self._send_empty(status=200)
+            elif SEND_MODE == "errcode":
+                self._send_json(
+                    {"ret": 0, "errcode": -5, "errmsg": "mock errcode failure"}
+                )
             elif SEND_MODE == "error":
                 self._send_json({"ret": -3, "errmsg": "mock send failure"})
             elif SEND_MODE == "prepare":
@@ -221,10 +389,22 @@ class Handler(BaseHTTPRequestHandler):
             elif SEND_MODE == "http500":
                 self._send_raw("server down")
             else:
-                self._send_json({"ret": 0})
+                self._send_success()
             return
 
         self._send_json({"error": "unknown endpoint"}, status=404)
+
+    def _send_success(self):
+        self._send_json({"ret": 0, "message_id": 123456789})
+
+    def _wait_updates(self):
+        deadline = time.time() + 10
+        while SEND_WAIT_UPDATES > 0 and time.time() < deadline:
+            with LOG_LOCK:
+                ready = UPDATES_INDEX >= SEND_WAIT_UPDATES
+            if ready:
+                break
+            time.sleep(0.01)
 
 
 def main():

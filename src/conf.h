@@ -15,6 +15,7 @@
 /* 运行时配置，对应 ~/.config/wxpush/conf.ini */
 typedef struct {
     char base_url[WX_BASE_URL_MAX];
+    char cdn_base_url[WX_BASE_URL_MAX];
     char bot_token[WX_TOKEN_MAX];
     char to_user_id[WX_WXID_MAX];
     char context_token[WX_CTX_MAX];

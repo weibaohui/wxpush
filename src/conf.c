@@ -22,6 +22,7 @@
 
 /* 配置里的默认值；登录成功后会写入真实值 */
 static const char *DEFAULT_BASE = "https://ilinkai.weixin.qq.com/";
+static const char *DEFAULT_CDN_BASE = "https://novac2c.cdn.weixin.qq.com/c2c";
 #define DEFAULT_CHANNEL_VERSION "2.4.10"
 
 /* 把字符串安全拷入定长字段 */
@@ -201,6 +202,8 @@ static void apply_kv(WxConf *c, const char *key, const char *val)
 {
     if (strcmp(key, "ilink.base_url") == 0) {
         set_field(c->base_url, sizeof(c->base_url), val);
+    } else if (strcmp(key, "ilink.cdn_base_url") == 0) {
+        set_field(c->cdn_base_url, sizeof(c->cdn_base_url), val);
     } else if (strcmp(key, "ilink.bot_token") == 0) {
         set_field(c->bot_token, sizeof(c->bot_token), val);
     } else if (strcmp(key, "ilink.to_user_id") == 0) {
@@ -227,6 +230,7 @@ int wx_conf_load(WxConf *c)
     }
     memset(c, 0, sizeof(*c));
     set_field(c->base_url, sizeof(c->base_url), DEFAULT_BASE);
+    set_field(c->cdn_base_url, sizeof(c->cdn_base_url), DEFAULT_CDN_BASE);
     set_field(c->channel_version, sizeof(c->channel_version),
               DEFAULT_CHANNEL_VERSION);
     c->context_token_at = 0;
@@ -269,6 +273,10 @@ int wx_conf_load(WxConf *c)
         const char *env = getenv("WXPUSH_ILINK_BASE");
         if (env != NULL && env[0] != '\0') {
             set_field(c->base_url, sizeof(c->base_url), env);
+        }
+        env = getenv("WXPUSH_CDN_BASE");
+        if (env != NULL && env[0] != '\0') {
+            set_field(c->cdn_base_url, sizeof(c->cdn_base_url), env);
         }
     }
     return 0;
@@ -316,6 +324,7 @@ int wx_conf_save(const WxConf *c)
         /* 继续写，至少数据不丢；权限问题在下方检查 */
     }
     fprintf(fp, "ilink.base_url=%s\n", c->base_url);
+    fprintf(fp, "ilink.cdn_base_url=%s\n", c->cdn_base_url);
     fprintf(fp, "ilink.bot_token=%s\n", c->bot_token);
     fprintf(fp, "ilink.to_user_id=%s\n", c->to_user_id);
     fprintf(fp, "ilink.context_token=%s\n", c->context_token);

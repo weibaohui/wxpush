@@ -1,11 +1,11 @@
 # wxpush
 
-把一行提醒文字推送到你的个人微信 —— 一个零依赖的 C99 命令行小程序。
+把提醒文字、图片、音频和视频推送到你的个人微信 —— 一个零依赖的 C99 命令行小程序。
 
 它走腾讯官方的 **iLink / ClawBot** 协议（不是企业微信、不是公众号、不是灰产网关），
 协议细节与官方 npm 包 [`@tencent-weixin/openclaw-weixin`](https://www.npmjs.com/package/@tencent-weixin/openclaw-weixin)
-2.4.10 及 Rust 协议 SDK 交叉核对。二维码、登录、长轮询、发消息全部直连
-`https://ilinkai.weixin.qq.com/`。
+2.4.10 及 Rust 协议 SDK 交叉核对。二维码、登录、长轮询、发消息直连
+`https://ilinkai.weixin.qq.com/`，媒体文件按协议在本地加密后上传到微信 CDN。
 
 ## 三步上手
 
@@ -23,6 +23,9 @@ make build
 ./wxpush send "18:30 开会"
 echo "该喝水了" | ./wxpush send
 ./wxpush send -t "提醒" "18:30 开会"
+./wxpush send --image /tmp/screenshot.png
+./wxpush send -t "语音简报" --audio /tmp/brief.mp3
+./wxpush send --video /tmp/clip.mp4
 ```
 
 `login` 成功后会把 `bot_token` 与登录返回的 `baseurl` 写入
@@ -104,6 +107,10 @@ wxpush bind [--wait <秒>]        在总等待窗口（默认 60 秒）内反复
                                  等待用户消息并抓取 context_token 与 wxid
 wxpush send [选项] [内容]        发送；无参数时从 stdin 读取
 wxpush send -t "标题" "内容"     标题与正文以换行分隔
+wxpush send --image <path>       发送图片（jpg/jpeg/png/gif/webp/bmp）
+wxpush send --audio <path>       发送音频（以可播放的音频文件附件发送）
+wxpush send --video <path>       发送视频（建议 H.264/AAC MP4）
+wxpush send --voice <path>       发送原生语音气泡（实验性，见下文）
 wxpush status                    登录状态、接口地址、配置路径
 wxpush daemon [--poll-timeout 35]
                                  常驻长轮询，只刷新 context_token（不发送消息）；
@@ -112,6 +119,107 @@ wxpush help
 ```
 
 文本上限 4000 字节（UTF-8 安全边界），超长会自动拆成多条依次发送。
+
+## 媒体消息
+
+`wxpush send` 支持 `--image`、`--audio`、`--video` 和实验性的 `--voice`。
+一次命令只能带一种媒体；可以同时附带 `-t "标题"`、一段说明文字，或通过
+stdin 传入说明文字。
+
+| 选项 | 上传 `media_type` | 发送 item | 支持扩展名 | 说明 |
+| --- | --- | --- | --- | --- |
+| `--image` | `1` | `image_item` | jpg/jpeg/png/gif/webp/bmp | 图片；`mid_size` 为密文大小 |
+| `--audio` | `3` | `file_item` | mp3/wav/ogg/opus/m4a/aac/flac/amr/silk | 默认音频路径：作为可播放/可打开的音频文件附件发送 |
+| `--video` | `2` | `video_item` | mp4/mov/m4v/webm/mkv/avi | 视频；`video_size` 为密文大小，MP4 会附带解析出的 `play_length`（毫秒） |
+| `--voice` | `4` | `voice_item` | silk/mp3/amr/ogg | 实验性原生语音气泡；会解析 `encode_type`、采样率、位深与 `playtime` |
+
+### 为什么音频默认走文件附件
+
+腾讯官方 SDK 与协议实现都包含 `voice_item`，服务端也会接受并返回
+`message_id`；但当前微信客户端普遍**不渲染第三方 bot 发出的原生 VOICE 气泡**，
+用户侧可能完全看不到。为了让 `--audio` 稳定可用，默认按协议
+`media_type=3`（FILE）上传并发送 `file_item`，微信里会显示为可点击播放/打开的
+音频文件附件。
+
+`--voice` 仍保留给需要实验原生语音气泡的场景，发送后会明确提示
+“微信客户端当前可能不显示第三方语音气泡”。需要可靠送达请优先使用
+`--audio`。
+
+### 标题与说明文字
+
+iLink 协议要求一条 `sendmessage` 只包含一个 item，`[text_item, image_item]`
+混发会被服务端拒绝。因此带说明的媒体命令会：
+
+1. 先按 4000 字节上限发送说明文字（标题与正文以换行分隔，超长拆成多条）；
+2. 再上传并发送媒体消息。
+
+没有标题/说明时只发送一条媒体消息。媒体命令在非交互终端且未提供文字参数时
+会读取 stdin；空 stdin 视为无说明。
+
+### 本地校验与加密上传
+
+媒体发送前先做本地校验，失败时不会发起任何 HTTP 请求：
+
+- 文件必须存在、是普通文件且非空；
+- 扩展名必须在对应类型白名单内，文件头 magic 必须与扩展名一致；
+- 默认单个文件上限 100MB（`WXPUSH_MEDIA_MAX_BYTES` 可调），避免误传超大文件。
+
+上传流程与官方 `@tencent-weixin/openclaw-weixin` 2.4.10 对齐：
+
+1. 计算明文大小 `rawsize`、MD5 `rawfilemd5`，生成随机 16 字节 `filekey` 与
+   AES-128 密钥；用 AES-128-ECB + PKCS#7 加密，得到密文大小 `filesize`；
+2. 调用 `POST ilink/bot/getuploadurl`，携带 `filekey`、`media_type`、
+   `to_user_id`、`rawsize`、`rawfilemd5`、`filesize`、`no_need_thumb=true`、
+   `aeskey`（十六进制）与 `base_info.channel_version`；
+3. 优先使用响应里的 `upload_full_url`；若只返回 `upload_param`，则拼成
+   `<cdn_base_url>/upload?encrypted_query_param=<URL 编码>&filekey=<URL 编码>`，
+   `cdn_base_url` 默认 `https://novac2c.cdn.weixin.qq.com/c2c`；
+4. 以 `Content-Type: application/octet-stream` POST 密文；成功条件是 HTTP 200
+   且响应头含非空 `x-encrypted-param`（作为下载参数）；
+5. 发送 `sendmessage`：`CDNMedia.encrypt_query_param` 填下载参数，
+   `CDNMedia.aes_key` 填 `base64(十六进制密钥字符串)`，`encrypt_type=1`，
+   并携带当前 `context_token` 和对应媒体 item。
+
+### 超时、重试与失败路径
+
+- `getuploadurl`：网络错误、请求超时或 HTTP 5xx 会自动重试一次（共 2 次），
+  默认单次超时 15 秒（`WXPUSH_API_TIMEOUT_MS`）；业务失败打印 `ret`/`errcode`/
+  `errmsg` 并提示可能是媒体权限、会话过期或频率限制；`ret=-14` 直接提示重新登录。
+- CDN 上传：4xx 立即失败（透出 HTTP 状态码与 `x-error-message`/响应正文）；
+  5xx、网络错误、超时、缺少 `x-encrypted-param` 最多尝试 3 次，默认单次超时
+  120 秒（`WXPUSH_UPLOAD_TIMEOUT_MS`），重试间隔 1 秒
+  （`WXPUSH_UPLOAD_RETRY_MS`）。
+- `sendmessage`：沿用文字发送策略。业务失败时完整刷新一次 `getupdates`，
+  然后用刷新后的 `context_token` 重发**同一个已上传 CDN 引用**，不会重复上传；
+  `ret=-14` 不刷新、不重试。
+- 服务端未返回 `message_id` 时退出码仍为 0，但 stderr 会提示消息可能未实际投递。
+
+### 与 daemon 的协作
+
+媒体发送会在本地校验完成后、调用 `getuploadurl` 之前重新读取共享配置，
+直接复用 daemon 刚刷新的 `context_token` / `to_user_id`；每条 `sendmessage`
+前还会再次读取配置。因此长期运行 `wxpush daemon` 时，CLI 媒体发送不会使用
+过期快照。若媒体消息业务失败并触发刷新，重发时复用已上传的 CDN 引用，
+不会再次加密上传。
+
+### 实测限制与已知问题
+
+- 真实 `getuploadurl` 元数据探测：图片请求在 1B / 1MB / 20MB / 100MB / 200MB
+  下均返回 `upload_full_url`，该阶段未发现服务端拒绝大小；这不代表 CDN 或
+  微信客户端一定能展示同等大小的文件。CLI 默认 100MB 上限是本地安全阀，
+  可按需调整，但超大文件会增加内存、上传时长与失败概率。
+- 真实 CDN 上传探测：一个 205,794 字节的 PNG 经 AES-128-ECB + PKCS#7 加密为
+  205,808 字节后 POST，CDN 返回 HTTP 200 且 `x-encrypted-param` 非空（488 字符），
+  与 mock 自测覆盖的流程一致。
+- 真实客户端投递需要有效的 `context_token`（先由用户给 ClawBot 发消息）。
+  若缓存凭据已过期且常驻 daemon 正持有长轮询锁，`send` 的自动刷新可能等待锁
+  超时；此时先给 ClawBot 发一条消息让 daemon 写入新凭据，再重试媒体发送即可。
+- 图片上传前只校验本地 magic；不同微信版本对 GIF/WebP/BMP 的展示可能不同，
+  日常建议使用 PNG/JPG。
+- 视频建议使用 H.264 + AAC 的 MP4；微信客户端可能二次压缩或转码。非 MP4 容器
+  不解析 `play_length`，该字段会省略。
+- 原生 `--voice` 受微信客户端渲染限制（见上文），属于实验性能力；音频请使用
+  `--audio`。
 
 ## 定时提醒
 
@@ -181,6 +289,7 @@ launchctl load ~/Library/LaunchAgents/com.example.wxpush.daemon.plist
 | 键 | 说明 |
 | --- | --- |
 | `ilink.base_url` | 接口地址；登录返回的 `baseurl` 优先 |
+| `ilink.cdn_base_url` | 媒体 CDN 基础地址，默认 `https://novac2c.cdn.weixin.qq.com/c2c`；仅当 `getuploadurl` 只返回 `upload_param` 时用于拼接上传 URL |
 | `ilink.bot_token` | 登录凭据 |
 | `ilink.to_user_id` | 用户 wxid |
 | `ilink.context_token` | 会话凭据，发送必需 |
@@ -192,12 +301,18 @@ launchctl load ~/Library/LaunchAgents/com.example.wxpush.daemon.plist
 
 - `WXPUSH_CONF_DIR`：覆盖配置目录（自测用）
 - `WXPUSH_ILINK_BASE`：覆盖接口地址（切换网关或联调 mock）
+- `WXPUSH_CDN_BASE`：覆盖媒体 CDN 基础地址
 - `WXPUSH_POLL_TIMEOUT_MS`：长轮询单次超时（毫秒，默认 35000；daemon 的
   `--poll-timeout` 优先）
 - `WXPUSH_BIND_WAIT_MS`：bind / send 等凭据的总等待窗口（毫秒，默认 60000；
   `bind --wait` 优先，主要用于自测）
 - `WXPUSH_RETRY_MS` / `WXPUSH_BACKOFF_MS`：失败重试 / 退避等待毫秒数
-  （默认 2000 / 30000；`WXPUSH_BACKOFF_MS` 仅 daemon 使用，主要用于自测）
+  （默认 2000 / 30000；仅用于长轮询与 daemon，`WXPUSH_BACKOFF_MS` 仅 daemon
+  使用，主要用于自测）
+- `WXPUSH_MEDIA_MAX_BYTES`：本地媒体文件大小上限（字节，默认 104857600）
+- `WXPUSH_API_TIMEOUT_MS`：`getuploadurl` 等 API 单次超时（毫秒，默认 15000）
+- `WXPUSH_UPLOAD_TIMEOUT_MS`：CDN 上传单次超时（毫秒，默认 120000）
+- `WXPUSH_UPLOAD_RETRY_MS`：CDN 上传 / `getuploadurl` 重试间隔（毫秒，默认 1000）
 
 ## 退出码
 
@@ -213,6 +328,15 @@ launchctl load ~/Library/LaunchAgents/com.example.wxpush.daemon.plist
 - **`还没登录，请先运行 wxpush login`**：配置里没有 `bot_token`。
 - **`没有收到消息：请先在微信里给 ClawBot 发一条任意消息`**：
   缺少 `context_token`，这是协议限制，不是 bug。
+- **`获取上传地址失败：ret=... errmsg=...（可能是媒体权限...）`**：
+  `getuploadurl` 业务失败；检查登录态、会话是否过期、账号是否具备媒体权限或
+  是否触发频率限制。`ret=-14` 需要重新运行 `wxpush login`。
+- **`CDN 上传被拒绝：HTTP 4xx：...`**：CDN 明确拒绝（格式/大小/权限等），不会
+  重试；错误里会带 `x-error-message` 或响应正文。
+- **`CDN 上传失败：...（已尝试 3 次）`**：CDN 5xx、网络错误、超时或响应缺少
+  `x-encrypted-param`；检查网络/代理与 `WXPUSH_UPLOAD_TIMEOUT_MS`。
+- **`文件内容与扩展名不符` / `文件过大`**：本地媒体校验失败，未发起任何网络
+  请求；检查文件格式或调整 `WXPUSH_MEDIA_MAX_BYTES`。
 - **`ret=-3 errmsg=...` 之类**：业务失败，stderr 会原样打印 `ret` 与 `errmsg`。
 - **`ret=-2 errmsg=prepare failed`**：通常是 `context_token` 缺失或已过期。
   stderr 会同时显示该凭据的刷新时间；`send` 会尝试刷新一次，若仍失败会提示
@@ -237,6 +361,10 @@ launchctl load ~/Library/LaunchAgents/com.example.wxpush.daemon.plist
 `X-WECHAT-UIN: base64(随机 uint32 的十进制字符串)`。登录取码与状态轮询是
 GET，只带公共头。
 
+媒体发送使用 `ilink/bot/getuploadurl` 与 CDN `/upload`；CDN 上传只带
+`Content-Type: application/octet-stream`，不携带 bot 鉴权头，媒体引用、
+`aes_key`、`encrypt_type` 与 `context_token` 都在随后的 `sendmessage` 中传递。
+
 官方后续若调整版本号或字段，只需改 `src/ilink.h` 里的
 `WXPUSH_CHANNEL_VERSION`；若响应结构变化，需要同步调整解析逻辑。
 
@@ -260,23 +388,32 @@ make clean
 写入 `context_token`、空响应也落盘游标、daemon 长时间运行后 send 采用最新
 凭据、daemon 与 send 并发时串行刷新、等待锁受总窗口约束、daemon 刷新后
 send 的轮询为空仍使用共享新凭据重试、login 合并并发配置、未落盘凭据发送、
-未来时间戳诊断。真实扫码不参与自动化测试。
+未来时间戳诊断。媒体部分覆盖 MD5/AES-128-ECB/PKCS#7 向量与往返、
+`getuploadurl` 字段、上传密文解密还原、图片/音频/视频/原生语音 item 字段、
+标题与 stdin 说明的文字先发、`upload_param` 回退与 URL 编码、
+`WXPUSH_CDN_BASE` 覆盖、CDN 4xx/5xx/超时/缺头与 3 次重试、`getuploadurl`
+瞬时错误重试与各类业务失败、媒体发送失败刷新重发不重传、缺 `message_id` 提示、
+本地校验错误不发 HTTP、daemon 刷新后 media 复用最新 `context_token`。
+真实扫码与真实微信客户端投递不参与自动化测试。
 
 ## 代码结构
 
 ```
 src/main.c            CLI 解析与命令分发
 src/conf.c conf.h     配置读写、配置锁与登录/轮询提交协调（0600、原子替换）
-src/http.c http.h     libcurl 封装（毫秒超时、超时标志），错误透出 HTTP code + body 前 200 字节
+src/http.c http.h     libcurl 封装（毫秒超时、超时标志、二进制 POST、响应头抓取），错误透出 HTTP code + body 前 200 字节
+src/crypto.c crypto.h MD5、AES-128-ECB、PKCS#7 填充（不引入 OpenSSL）
 src/ilink.c ilink.h   协议请求层、getupdates、sendmessage
 src/wait.c            bind / send 共用的总等待窗口循环长轮询
 src/daemon.c          daemon 连续长轮询循环（超时、longpolling_timeout_ms、重试/退避）
 src/login.c           扫码登录流程（拆分自 ilink.c，保持单文件 <300 行）
-src/send.c send.h     sendmessage 报文构造、发送与失败刷新重试、4000 字节切分
+src/send.c send.h     结构化 sendmessage item 构造、发送与失败刷新重试、4000 字节切分
+src/media.c media.h   本地校验、媒体元数据解析、getuploadurl、CDN 加密上传与发送
 src/qr.c qr.h         ANSI 半块字符二维码；macOS 下 ImageIO 导出 PNG
 src/util.c util.h     base64、随机数、时间戳、UTF-8 切分、URL 编码
 src/third_party/yyjson/     JSON（MIT）
 src/third_party/qrcodegen/  QR 编码（Nayuki, MIT）
-tests/mock_ilink.py         标准库 mock 服务器（含脚本化长轮询）
+tests/mock_ilink.py         标准库 mock 服务器（含脚本化长轮询、上传与 CDN 模式）
+tests/crypto_check.c        MD5/AES 自检与密文解密辅助
 tests/selftest.sh           端到端自测
 ```

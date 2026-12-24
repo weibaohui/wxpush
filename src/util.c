@@ -122,7 +122,7 @@ void wx_url_encode(char *out, size_t cap, const char *s)
     static const char HEX[] = "0123456789ABCDEF";
     size_t o = 0;
 
-    for (; *s != '\0' && o + 4 < cap; s++) {
+    for (; *s != '\0' && o + 3 < cap; s++) {
         unsigned char ch = (unsigned char)*s;
         if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
             (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' ||

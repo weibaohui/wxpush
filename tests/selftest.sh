@@ -43,10 +43,12 @@ trap cleanup EXIT
 start_mock() {
     local um="${1:-message}" sm="${2:-ok}" qm="${3:-confirmed}"
     local script="${4:-}"
+    local up="${5:-full_url}" cdn="${6:-ok}"
     stop_mock
     rm -f "$LOG" "$PORTFILE"
     MOCK_LOG="$LOG" MOCK_UPDATES="$um" MOCK_SEND="$sm" MOCK_QR="$qm" \
         MOCK_UPDATES_SCRIPT="$script" \
+        MOCK_UPLOAD="$up" MOCK_CDN="$cdn" \
         python3 "$ROOT/tests/mock_ilink.py" --port-file "$PORTFILE" \
         >"$WORK/mock.out" 2>&1 &
     MOCK_PID=$!
@@ -65,6 +67,7 @@ write_conf() {
     chmod 700 "$dir"
     cat >"$dir/conf.ini" <<EOF
 ilink.base_url=$WXPUSH_ILINK_BASE/
+ilink.cdn_base_url=$WXPUSH_ILINK_BASE/c2c
 ilink.bot_token=$token
 ilink.to_user_id=$wxid
 ilink.context_token=$ctx
@@ -77,6 +80,13 @@ EOF
 
 run() {
     "$BIN" "$@" >"$WORK/out" 2>"$WORK/err"
+    RC=$?
+}
+
+run_stdin() {
+    local input="$1"
+    shift
+    printf '%s' "$input" | "$BIN" "$@" >"$WORK/out" 2>"$WORK/err"
     RC=$?
 }
 
@@ -1019,6 +1029,676 @@ for ((i = 0; i < 100; i++)); do
 done
 stop_daemon
 assert_derr_has "已恢复" "恢复后打印继续轮询提示"
+stop_mock
+
+echo "== 13. media：加密上传与图片/音频/视频/语音发送 =="
+CRYPTO="$WORK/crypto_check"
+if clang -std=c99 -Wall -Wextra -O2 -I"$ROOT/src" \
+    "$ROOT/tests/crypto_check.c" "$ROOT/src/crypto.c" \
+    -o "$CRYPTO" >"$WORK/crypto.build" 2>&1 &&
+    "$CRYPTO" >"$WORK/crypto.out" 2>&1; then
+    ok "crypto_check：MD5/AES-128/PKCS#7 自检"
+else
+    bad "crypto_check 编译或自检失败"
+fi
+
+MEDIA_DIR="$WORK/media"
+mkdir -p "$MEDIA_DIR"
+python3 - "$MEDIA_DIR" <<'PY'
+import pathlib
+import struct
+import sys
+
+d = pathlib.Path(sys.argv[1])
+
+image = b"\x89PNG\r\n\x1a\n" + b"wxpush-image-payload-0123456789"
+(d / "pic.png").write_bytes(image)
+(d / "empty.png").write_bytes(b"")
+(d / "bad.png").write_bytes(b"not a png")
+(d / "note.txt").write_bytes(b"not media")
+(d / "large.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"x" * 200)
+
+mp3 = b""
+for idx in range(2):
+    frame = b"\xff\xfb\x90\x00" + bytes([idx + 1]) * 4 + b"\x00" * 409
+    mp3 += frame
+(d / "sound.mp3").write_bytes(mp3)
+
+silk = b"\x02#!SILK_V3" + (
+    b"\x0a\x00" + b"\x01\x02\x03\x04\x05\x06\x07\x08"
+) * 2
+(d / "voice.silk").write_bytes(silk)
+
+ftyp = struct.pack(">I4s4sI", 16, b"ftyp", b"isom", 0)
+mvhd_payload = (
+    b"\x00\x00\x00\x00"
+    + b"\x00" * 8
+    + struct.pack(">II", 1000, 5000)
+    + b"\x00" * 80
+)
+mvhd = struct.pack(">I4s", 8 + len(mvhd_payload), b"mvhd") + mvhd_payload
+moov = struct.pack(">I4s", 8 + len(mvhd), b"moov") + mvhd
+(d / "clip.mp4").write_bytes(ftyp + moov)
+PY
+export WX_MEDIA_DIR="$MEDIA_DIR" WX_CRYPTO="$CRYPTO"
+
+echo "== 13a. image：getuploadurl、加密上传、sendmessage =="
+start_mock empty ok confirmed "" full_url ok
+export WXPUSH_CONF_DIR="$WORK/c13a"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-media-1 wxid_media_1
+run send --image "$MEDIA_DIR/pic.png"
+assert_rc 0 "image 发送退出码为 0"
+assert_out_has "已发送" "image 输出已发送"
+assert_err_not_has "可能不显示" "image 不发语音实验性警告"
+check_log "image：getuploadurl 字段、鉴权头与无 getupdates" '
+import base64, hashlib, json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+up = [e for e in es if e["path"].endswith("/getuploadurl")]
+u = [e for e in es if e["path"].endswith("/getupdates")]
+raw = open(os.path.join(os.environ["WX_MEDIA_DIR"], "pic.png"), "rb").read()
+if len(up) != 1 or u:
+    sys.exit(1)
+b = up[0]["body"]
+h = up[0]["headers"]
+padded = ((len(raw) // 16) + 1) * 16
+hexkey = b["aeskey"]
+ok = (
+    b["media_type"] == 1
+    and b["rawsize"] == len(raw)
+    and b["rawfilemd5"] == hashlib.md5(raw).hexdigest()
+    and b["filesize"] == padded
+    and b["no_need_thumb"] is True
+    and b["to_user_id"] == "wxid_media_1"
+    and len(b["filekey"]) == 32
+    and len(hexkey) == 32
+    and all(c in "0123456789abcdef" for c in hexkey)
+    and b["base_info"]["channel_version"] == "2.4.10"
+    and h.get("ilink-app-id") == "bot"
+    and h.get("authorization", "").startswith("Bearer ")
+    and up[0]["uin_decoded"] is not None
+)
+sys.exit(0 if ok else 1)
+'
+check_log "image：CDN 收到密文、响应头和发送引用字段" '
+import base64, json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+up = [e for e in es if e["path"].endswith("/getuploadurl")][0]
+cdn = [e for e in es if e["path"].endswith("/c2c/upload")]
+snd = [e for e in es if e["path"].endswith("/sendmessage")]
+if len(cdn) != 1 or len(snd) != 1:
+    sys.exit(1)
+u = up["body"]
+padded = u["filesize"]
+c = cdn[0]
+s = snd[0]["body"]
+msg = s["msg"]
+items = msg["item_list"]
+media = items[0]["image_item"]["media"]
+want_key = base64.b64encode(u["aeskey"].encode()).decode()
+ok = (
+    c["headers"].get("content-type") == "application/octet-stream"
+    and "authorization" not in c["headers"]
+    and c["body_size"] == padded
+    and c["query"].get("filekey") == [u["filekey"]]
+    and c["query"].get("encrypted_query_param") == ["mock-upload-param-1"]
+    and len(items) == 1
+    and items[0]["type"] == 2
+    and items[0]["image_item"]["mid_size"] == padded
+    and media["encrypt_query_param"] == "mock-download-param-1"
+    and media["aes_key"] == want_key
+    and media["encrypt_type"] == 1
+    and msg["context_token"] == "ctx-media-1"
+    and msg["to_user_id"] == "wxid_media_1"
+    and msg["message_type"] == 2
+    and msg["message_state"] == 2
+    and s["base_info"]["channel_version"] == "2.4.10"
+)
+sys.exit(0 if ok else 1)
+'
+if LOG="$LOG" python3 -c '
+import base64, json, os, subprocess, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+up = [e for e in es if e["path"].endswith("/getuploadurl")][0]["body"]
+cdn = [e for e in es if e["path"].endswith("/c2c/upload")][0]
+cipher = os.path.join(os.environ["WX_MEDIA_DIR"], "..", "cipher.bin")
+plain = os.path.join(os.environ["WX_MEDIA_DIR"], "..", "plain.bin")
+with open(cipher, "wb") as fp:
+    fp.write(base64.b64decode(cdn["body_b64"]))
+r = subprocess.run([os.environ["WX_CRYPTO"], "dec", up["aeskey"],
+                    cipher, plain])
+src = open(os.path.join(os.environ["WX_MEDIA_DIR"], "pic.png"), "rb").read()
+sys.exit(0 if r.returncode == 0 and open(plain, "rb").read() == src else 1)
+'; then
+    ok "image：上传密文 AES 解密后与原文完全一致"
+else
+    bad "image：上传密文无法还原为原文"
+fi
+stop_mock
+
+echo "== 13b. audio：按文件附件上传并以 file_item 发送 =="
+start_mock empty ok confirmed "" full_url ok
+export WXPUSH_CONF_DIR="$WORK/c13b"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-media-audio wxid_media_1
+run send --audio "$MEDIA_DIR/sound.mp3"
+assert_rc 0 "audio 发送退出码为 0"
+assert_out_has "已发送" "audio 输出已发送"
+assert_err_not_has "可能不显示" "audio 附件不发原生语音警告"
+check_log "audio：media_type=3、file_item 长度与文件名正确" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+up = [e for e in es if e["path"].endswith("/getuploadurl")][0]["body"]
+snd = [e for e in es if e["path"].endswith("/sendmessage")]
+raw = open(os.path.join(os.environ["WX_MEDIA_DIR"], "sound.mp3"), "rb").read()
+padded = ((len(raw) // 16) + 1) * 16
+if len(snd) != 1:
+    sys.exit(1)
+it = snd[0]["body"]["msg"]["item_list"][0]
+fi = it["file_item"]
+ok = (
+    up["media_type"] == 3
+    and up["rawsize"] == len(raw)
+    and up["filesize"] == padded
+    and it["type"] == 4
+    and fi["file_name"] == "sound.mp3"
+    and fi["len"] == str(len(raw))
+    and fi["media"]["encrypt_query_param"] == "mock-download-param-1"
+    and fi["media"]["encrypt_type"] == 1
+    and snd[0]["body"]["msg"]["context_token"] == "ctx-media-audio"
+)
+sys.exit(0 if ok else 1)
+'
+stop_mock
+
+echo "== 13c. video：media_type=2、video_item 与播放时长 =="
+start_mock empty ok confirmed "" full_url ok
+export WXPUSH_CONF_DIR="$WORK/c13c"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-media-video wxid_media_1
+run send --video "$MEDIA_DIR/clip.mp4"
+assert_rc 0 "video 发送退出码为 0"
+assert_out_has "已发送" "video 输出已发送"
+check_log "video：video_size 为密文大小且 play_length=5000ms" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+up = [e for e in es if e["path"].endswith("/getuploadurl")][0]["body"]
+snd = [e for e in es if e["path"].endswith("/sendmessage")]
+raw = open(os.path.join(os.environ["WX_MEDIA_DIR"], "clip.mp4"), "rb").read()
+padded = ((len(raw) // 16) + 1) * 16
+if len(snd) != 1:
+    sys.exit(1)
+it = snd[0]["body"]["msg"]["item_list"][0]
+vi = it["video_item"]
+ok = (
+    up["media_type"] == 2
+    and up["rawsize"] == len(raw)
+    and up["filesize"] == padded
+    and it["type"] == 5
+    and vi["video_size"] == padded
+    and vi["play_length"] == 5000
+    and vi["media"]["encrypt_query_param"] == "mock-download-param-1"
+    and vi["media"]["encrypt_type"] == 1
+)
+sys.exit(0 if ok else 1)
+'
+stop_mock
+
+echo "== 13d. voice：实验性原生 SILK 语音与格式元数据 =="
+start_mock empty ok confirmed "" full_url ok
+export WXPUSH_CONF_DIR="$WORK/c13d"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-media-voice wxid_media_1
+run send --voice "$MEDIA_DIR/voice.silk"
+assert_rc 0 "voice 发送退出码为 0"
+assert_out_has "已发送" "voice 输出已发送"
+assert_err_has "微信客户端当前可能不显示第三方语音气泡" "voice 提示实验性限制"
+check_log "voice：media_type=4、SILK 编码/采样率/时长字段正确" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+up = [e for e in es if e["path"].endswith("/getuploadurl")][0]["body"]
+snd = [e for e in es if e["path"].endswith("/sendmessage")]
+raw = open(os.path.join(os.environ["WX_MEDIA_DIR"], "voice.silk"), "rb").read()
+padded = ((len(raw) // 16) + 1) * 16
+if len(snd) != 1:
+    sys.exit(1)
+it = snd[0]["body"]["msg"]["item_list"][0]
+vo = it["voice_item"]
+ok = (
+    up["media_type"] == 4
+    and up["rawsize"] == len(raw)
+    and up["filesize"] == padded
+    and it["type"] == 3
+    and vo["encode_type"] == 6
+    and vo["sample_rate"] == 24000
+    and vo["bits_per_sample"] == 16
+    and vo["playtime"] == 40
+    and vo["media"]["encrypt_query_param"] == "mock-download-param-1"
+    and vo["media"]["encrypt_type"] == 1
+)
+sys.exit(0 if ok else 1)
+'
+stop_mock
+
+echo "== 13e. caption：标题/正文与 stdin 说明先发文本再发媒体 =="
+start_mock empty ok confirmed "" full_url ok
+export WXPUSH_CONF_DIR="$WORK/c13e"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-media-caption wxid_media_1
+run send -t "标题" "说明" --image "$MEDIA_DIR/pic.png"
+assert_rc 0 "带标题说明的 image 退出码为 0"
+run_stdin $'来自管道的说明\n' send --image "$MEDIA_DIR/pic.png"
+assert_rc 0 "stdin 说明的 image 退出码为 0"
+check_log "caption：两条文本分别作为独立消息置于图片之前，且无 getupdates" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+s = [e for e in es if e["path"].endswith("/sendmessage")]
+up = [e for e in es if e["path"].endswith("/getuploadurl")]
+u = [e for e in es if e["path"].endswith("/getupdates")]
+if len(s) != 4 or len(up) != 2 or u:
+    sys.exit(1)
+items = [e["body"]["msg"]["item_list"] for e in s]
+ok = (
+    all(len(i) == 1 for i in items)
+    and items[0][0]["type"] == 1
+    and items[0][0]["text_item"]["text"] == "标题\n说明"
+    and items[1][0]["type"] == 2
+    and items[2][0]["type"] == 1
+    and items[2][0]["text_item"]["text"] == "来自管道的说明"
+    and items[3][0]["type"] == 2
+)
+sys.exit(0 if ok else 1)
+'
+stop_mock
+
+echo "== 13f. upload_param：cdn_base_url 拼接、URL 编码与 WXPUSH_CDN_BASE =="
+start_mock empty ok confirmed "" upload_param ok
+export WXPUSH_CONF_DIR="$WORK/c13f"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-media-param wxid_media_1
+run send --image "$MEDIA_DIR/pic.png"
+assert_rc 0 "upload_param 回退拼接发送成功"
+check_log "upload_param：路径为 /c2c/upload 且 query 已 URL 编码" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+up = [e for e in es if e["path"].endswith("/getuploadurl")][0]["body"]
+cdn = [e for e in es if e["path"].endswith("/c2c/upload")]
+if len(cdn) != 1:
+    sys.exit(1)
+c = cdn[0]
+ok = (
+    c["path"] == "/c2c/upload"
+    and "encrypted_query_param=mock%20upload%2Fparam%2B%3D%3D" in c["raw_query"]
+    and ("filekey=" + up["filekey"]) in c["raw_query"]
+    and c["query"].get("encrypted_query_param") == ["mock upload/param+=="]
+)
+sys.exit(0 if ok else 1)
+'
+grep -v '^ilink.cdn_base_url=' "$WXPUSH_CONF_DIR/conf.ini" \
+    >"$WXPUSH_CONF_DIR/conf.ini.new"
+mv "$WXPUSH_CONF_DIR/conf.ini.new" "$WXPUSH_CONF_DIR/conf.ini"
+export WXPUSH_CDN_BASE="$WXPUSH_ILINK_BASE/c2c"
+run send --image "$MEDIA_DIR/pic.png"
+unset WXPUSH_CDN_BASE
+assert_rc 0 "WXPUSH_CDN_BASE 环境变量覆盖成功"
+check_log "WXPUSH_CDN_BASE 覆盖后仍上传到配置的 /c2c/upload" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+cdn = [e for e in es if e["path"].endswith("/c2c/upload")]
+sys.exit(0 if len(cdn) == 2 and all(c["path"] == "/c2c/upload" for c in cdn) else 1)
+'
+stop_mock
+
+echo "== 13g. CDN 上传：重试、4xx 立即失败、缺头、超时与 5xx =="
+start_mock empty ok confirmed "" full_url fail-twice
+export WXPUSH_CONF_DIR="$WORK/c13g1"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-cdn-retry wxid_media_1
+export WXPUSH_UPLOAD_RETRY_MS=20
+run send --image "$MEDIA_DIR/pic.png"
+unset WXPUSH_UPLOAD_RETRY_MS
+assert_rc 0 "CDN 前两次 500 后第三次成功"
+assert_err_has "CDN 上传失败：HTTP 500：mock cdn busy（稍后重试）" "CDN 5xx 给出重试警告"
+check_log "CDN 重试：1 次 getuploadurl、3 次 CDN、最终下载参数为第 3 次" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+up = [e for e in es if e["path"].endswith("/getuploadurl")]
+cdn = [e for e in es if e["path"].endswith("/c2c/upload")]
+snd = [e for e in es if e["path"].endswith("/sendmessage")]
+if len(up) != 1 or len(cdn) != 3 or len(snd) != 1:
+    sys.exit(1)
+m = snd[0]["body"]["msg"]["item_list"][0]["image_item"]["media"]
+sys.exit(0 if m["encrypt_query_param"] == "mock-download-param-3" else 1)
+'
+stop_mock
+
+start_mock empty ok confirmed "" full_url client400
+export WXPUSH_CONF_DIR="$WORK/c13g2"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-cdn-400 wxid_media_1
+run send --image "$MEDIA_DIR/pic.png"
+assert_rc_nonzero "CDN 4xx 返回失败"
+assert_err_has "CDN 上传被拒绝：HTTP 400：mock bad upload" "CDN 4xx 透出状态码与 x-error-message"
+check_log "CDN 4xx：只尝试一次且不发 sendmessage" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+cdn = [e for e in es if e["path"].endswith("/c2c/upload")]
+snd = [e for e in es if e["path"].endswith("/sendmessage")]
+sys.exit(0 if len(cdn) == 1 and not snd else 1)
+'
+stop_mock
+
+start_mock empty ok confirmed "" full_url missing-header
+export WXPUSH_CONF_DIR="$WORK/c13g3"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-cdn-hdr wxid_media_1
+export WXPUSH_UPLOAD_RETRY_MS=20
+run send --image "$MEDIA_DIR/pic.png"
+unset WXPUSH_UPLOAD_RETRY_MS
+assert_rc_nonzero "CDN 200 缺少 x-encrypted-param 时失败"
+assert_err_has "响应缺少 x-encrypted-param 头" "缺头错误可读"
+assert_err_has "已尝试 3 次" "缺头按 3 次尝试"
+check_log "CDN 缺头：3 次尝试后不发 sendmessage" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+cdn = [e for e in es if e["path"].endswith("/c2c/upload")]
+snd = [e for e in es if e["path"].endswith("/sendmessage")]
+sys.exit(0 if len(cdn) == 3 and not snd else 1)
+'
+stop_mock
+
+start_mock empty ok confirmed "" full_url timeout-once
+export WXPUSH_CONF_DIR="$WORK/c13g4"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-cdn-timeout wxid_media_1
+export WXPUSH_UPLOAD_TIMEOUT_MS=400 WXPUSH_UPLOAD_RETRY_MS=20
+run send --image "$MEDIA_DIR/pic.png"
+unset WXPUSH_UPLOAD_TIMEOUT_MS WXPUSH_UPLOAD_RETRY_MS
+assert_rc 0 "CDN 首次超时后重试成功"
+assert_err_has "CDN 上传超时（400 毫秒）" "CDN 超时错误包含毫秒数"
+check_log "CDN 超时重试：2 次 CDN、1 次发送" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+cdn = [e for e in es if e["path"].endswith("/c2c/upload")]
+snd = [e for e in es if e["path"].endswith("/sendmessage")]
+sys.exit(0 if len(cdn) == 2 and len(snd) == 1 else 1)
+'
+stop_mock
+
+start_mock empty ok confirmed "" full_url error500
+export WXPUSH_CONF_DIR="$WORK/c13g5"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-cdn-500 wxid_media_1
+export WXPUSH_UPLOAD_RETRY_MS=20
+run send --image "$MEDIA_DIR/pic.png"
+unset WXPUSH_UPLOAD_RETRY_MS
+assert_rc_nonzero "CDN 持续 500 最终失败"
+assert_err_has "CDN 上传失败：HTTP 500：mock cdn down（已尝试 3 次）" "CDN 5xx 最终错误可读"
+stop_mock
+
+echo "== 13h. getuploadurl：瞬时错误重试与可读失败 =="
+start_mock empty ok confirmed "" http500-once ok
+export WXPUSH_CONF_DIR="$WORK/c13h1"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-upload-500 wxid_media_1
+export WXPUSH_UPLOAD_RETRY_MS=20
+run send --image "$MEDIA_DIR/pic.png"
+unset WXPUSH_UPLOAD_RETRY_MS
+assert_rc 0 "getuploadurl 首次 500 后重试成功"
+assert_err_has "获取上传地址失败：HTTP 500：mock upload 500（重试中）" "getuploadurl 5xx 给出重试警告"
+check_log "getuploadurl 5xx：2 次取址、1 次上传、1 次发送" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+up = [e for e in es if e["path"].endswith("/getuploadurl")]
+cdn = [e for e in es if e["path"].endswith("/c2c/upload")]
+snd = [e for e in es if e["path"].endswith("/sendmessage")]
+sys.exit(0 if len(up) == 2 and len(cdn) == 1 and len(snd) == 1 else 1)
+'
+stop_mock
+
+start_mock empty ok confirmed "" timeout-once ok
+export WXPUSH_CONF_DIR="$WORK/c13h2"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-upload-timeout wxid_media_1
+export WXPUSH_API_TIMEOUT_MS=300 WXPUSH_UPLOAD_RETRY_MS=20
+run send --image "$MEDIA_DIR/pic.png"
+unset WXPUSH_API_TIMEOUT_MS WXPUSH_UPLOAD_RETRY_MS
+assert_rc 0 "getuploadurl 首次超时后重试成功"
+assert_err_has "获取上传地址失败：请求超时（重试中）" "getuploadurl 超时给出重试警告"
+check_log "getuploadurl 超时：2 次取址、1 次上传、1 次发送" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+up = [e for e in es if e["path"].endswith("/getuploadurl")]
+cdn = [e for e in es if e["path"].endswith("/c2c/upload")]
+snd = [e for e in es if e["path"].endswith("/sendmessage")]
+sys.exit(0 if len(up) == 2 and len(cdn) == 1 and len(snd) == 1 else 1)
+'
+stop_mock
+
+start_mock empty ok confirmed "" error ok
+export WXPUSH_CONF_DIR="$WORK/c13h3"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-upload-err wxid_media_1
+run send --image "$MEDIA_DIR/pic.png"
+assert_rc_nonzero "getuploadurl 业务失败"
+assert_err_has "获取上传地址失败：ret=-1 errmsg=mock upload rejected" "getuploadurl 业务错误含 ret/errmsg"
+assert_err_has "可能是媒体权限" "getuploadurl 错误给出权限/会话排查提示"
+check_log "getuploadurl 业务错误：不重试、不上传、不发送" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+up = [e for e in es if e["path"].endswith("/getuploadurl")]
+cdn = [e for e in es if e["path"].endswith("/c2c/upload")]
+snd = [e for e in es if e["path"].endswith("/sendmessage")]
+sys.exit(0 if len(up) == 1 and not cdn and not snd else 1)
+'
+stop_mock
+
+start_mock empty ok confirmed "" errcode ok
+export WXPUSH_CONF_DIR="$WORK/c13h4"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-upload-errcode wxid_media_1
+run send --image "$MEDIA_DIR/pic.png"
+assert_rc_nonzero "getuploadurl errcode 失败"
+assert_err_has "errcode=-1" "getuploadurl errcode 原样透出"
+stop_mock
+
+start_mock empty ok confirmed "" expired ok
+export WXPUSH_CONF_DIR="$WORK/c13h5"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-upload-expired wxid_media_1
+run send --image "$MEDIA_DIR/pic.png"
+assert_rc_nonzero "getuploadurl ret=-14 失败"
+assert_err_has "bot_token 已失效，请重新运行 wxpush login" "getuploadurl -14 提示重新登录"
+check_log "getuploadurl -14：不上传、不发送" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+cdn = [e for e in es if e["path"].endswith("/c2c/upload")]
+snd = [e for e in es if e["path"].endswith("/sendmessage")]
+sys.exit(0 if not cdn and not snd else 1)
+'
+stop_mock
+
+start_mock empty ok confirmed "" no_url ok
+export WXPUSH_CONF_DIR="$WORK/c13h6"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-upload-nourl wxid_media_1
+run send --image "$MEDIA_DIR/pic.png"
+assert_rc_nonzero "getuploadurl 无 URL 失败"
+assert_err_has "服务端未返回 upload_full_url 或 upload_param" "无 URL 错误列出字段名"
+stop_mock
+
+start_mock empty ok confirmed "" http500 ok
+export WXPUSH_CONF_DIR="$WORK/c13h7"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-upload-500f wxid_media_1
+export WXPUSH_UPLOAD_RETRY_MS=20
+run send --image "$MEDIA_DIR/pic.png"
+unset WXPUSH_UPLOAD_RETRY_MS
+assert_rc_nonzero "getuploadurl 持续 500 最终失败"
+assert_err_has "错误：HTTP 500：mock upload 500" "getuploadurl 最终 HTTP 错误可读"
+check_log "getuploadurl 持续 500：共尝试 2 次、不上传、不发送" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+up = [e for e in es if e["path"].endswith("/getuploadurl")]
+cdn = [e for e in es if e["path"].endswith("/c2c/upload")]
+snd = [e for e in es if e["path"].endswith("/sendmessage")]
+sys.exit(0 if len(up) == 2 and not cdn and not snd else 1)
+'
+stop_mock
+
+echo "== 13i. 媒体 sendmessage：刷新重发不重传、成功提示与错误诊断 =="
+SCRIPT_MEDIA="$WORK/script_media.json"
+cat >"$SCRIPT_MEDIA" <<'EOF'
+[
+  {"json": {"ret": 0, "get_updates_buf": "buf-media-new", "msgs": [
+    {"message_type": 1, "from_user_id": "wxid_media_1",
+     "context_token": "ctx-media-new", "item_list": []}
+  ]}}
+]
+EOF
+
+start_mock script fail-once-media confirmed "$SCRIPT_MEDIA" full_url ok
+export WXPUSH_CONF_DIR="$WORK/c13i1"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-media-old wxid_media_1
+run send --image "$MEDIA_DIR/pic.png"
+assert_rc 0 "媒体业务失败刷新后重发成功"
+assert_conf "ilink.context_token=ctx-media-new" "媒体重发保存刷新后的 context_token"
+check_log "媒体重发：复用同一上传引用，第二次携带新 context_token" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+up = [e for e in es if e["path"].endswith("/getuploadurl")]
+cdn = [e for e in es if e["path"].endswith("/c2c/upload")]
+snd = [e for e in es if e["path"].endswith("/sendmessage")]
+if len(up) != 1 or len(cdn) != 1 or len(snd) != 2:
+    sys.exit(1)
+a = snd[0]["body"]["msg"]
+b = snd[1]["body"]["msg"]
+ma = a["item_list"][0]["image_item"]["media"]
+mb = b["item_list"][0]["image_item"]["media"]
+ok = (
+    a["context_token"] == "ctx-media-old"
+    and b["context_token"] == "ctx-media-new"
+    and ma == mb
+    and mb["encrypt_query_param"] == "mock-download-param-1"
+)
+sys.exit(0 if ok else 1)
+'
+stop_mock
+
+start_mock script prepare-once-media confirmed "$SCRIPT_MEDIA" full_url ok
+export WXPUSH_CONF_DIR="$WORK/c13i2"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-media-old2 wxid_media_1
+run send --image "$MEDIA_DIR/pic.png"
+assert_rc 0 "媒体 ret=-2 刷新后重发成功"
+check_log "媒体 ret=-2：仍只上传一次，重发使用新凭据" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+up = [e for e in es if e["path"].endswith("/getuploadurl")]
+cdn = [e for e in es if e["path"].endswith("/c2c/upload")]
+snd = [e for e in es if e["path"].endswith("/sendmessage")]
+if len(up) != 1 or len(cdn) != 1 or len(snd) != 2:
+    sys.exit(1)
+sys.exit(0 if snd[1]["body"]["msg"]["context_token"] == "ctx-media-new" else 1)
+'
+stop_mock
+
+start_mock empty no-message-id
+export WXPUSH_CONF_DIR="$WORK/c13i3"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-media-noid wxid_media_1
+run send --image "$MEDIA_DIR/pic.png"
+assert_rc 0 "缺 message_id 仍按成功返回"
+assert_out_has "已发送" "缺 message_id 仍打印已发送"
+assert_err_has "服务端未返回 message_id" "缺 message_id 给出投递不确定提示"
+stop_mock
+
+start_mock message errcode
+export WXPUSH_CONF_DIR="$WORK/c13i4"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-media-errcode wxid_media_1
+run send --image "$MEDIA_DIR/pic.png"
+assert_rc_nonzero "媒体 sendmessage errcode 失败"
+assert_err_has "ret=0 errcode=-5 errmsg=mock errcode failure" "媒体 errcode 原样透出"
+check_log "媒体 errcode：刷新重发一次但不再上传" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+up = [e for e in es if e["path"].endswith("/getuploadurl")]
+snd = [e for e in es if e["path"].endswith("/sendmessage")]
+sys.exit(0 if len(up) == 1 and len(snd) == 2 else 1)
+'
+stop_mock
+
+start_mock empty http500
+export WXPUSH_CONF_DIR="$WORK/c13i5"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-media-500 wxid_media_1
+run send --image "$MEDIA_DIR/pic.png"
+assert_rc_nonzero "媒体 sendmessage HTTP 500 失败"
+assert_err_has "HTTP 500：server down" "媒体 HTTP 错误可读"
+stop_mock
+
+echo "== 13j. 本地媒体校验：错误可读且不发 HTTP 请求 =="
+start_mock empty ok confirmed "" full_url ok
+export WXPUSH_CONF_DIR="$WORK/c13j"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-media-local wxid_media_1
+run send --image "$MEDIA_DIR/missing.png"
+assert_rc_nonzero "不存在文件失败"
+assert_err_has "找不到文件" "不存在文件错误可读"
+run send --image "$MEDIA_DIR/empty.png"
+assert_rc_nonzero "空文件失败"
+assert_err_has "文件为空" "空文件错误可读"
+run send --image "$MEDIA_DIR/note.txt"
+assert_rc_nonzero "不支持扩展名失败"
+assert_err_has "不支持的图片格式" "不支持格式错误可读"
+run send --image "$MEDIA_DIR/bad.png"
+assert_rc_nonzero "扩展名与内容不符失败"
+assert_err_has "文件内容与扩展名不符" "文件头校验错误可读"
+run send --image "$MEDIA_DIR/pic.png" --audio "$MEDIA_DIR/sound.mp3"
+assert_rc_nonzero "多个媒体参数失败"
+assert_err_has "一次只能发送一种媒体" "多个媒体参数错误可读"
+run send --image
+assert_rc_nonzero "媒体参数缺少路径失败"
+assert_err_has "参数 --image 缺少文件路径" "缺少媒体路径错误可读"
+export WXPUSH_MEDIA_MAX_BYTES=100
+run send --image "$MEDIA_DIR/large.png"
+unset WXPUSH_MEDIA_MAX_BYTES
+assert_rc_nonzero "超过大小上限失败"
+assert_err_has "文件过大" "超过大小上限错误可读"
+assert_err_has "上限 100 字节" "大小上限提示包含配置值"
+check_log "本地校验：所有失败路径均未发起 HTTP 请求" '
+import json, os, sys
+lines = [l for l in open(os.environ["LOG"]) if l.strip()]
+sys.exit(0 if not lines else 1)
+'
+stop_mock
+
+start_mock empty ok confirmed "" full_url ok
+export WXPUSH_CONF_DIR="$WORK/c13j2"
+write_conf "$WXPUSH_CONF_DIR" seed-token "" wxid_media_1
+T0=$(python3 -c 'import time; print(time.time())')
+run send --image "$MEDIA_DIR/bad.png"
+T1=$(python3 -c 'import time; print(time.time())')
+assert_rc_nonzero "无会话时坏文件仍然失败"
+assert_err_has "文件内容与扩展名不符" "无会话时先报本地文件错误"
+if python3 -c "import sys; sys.exit(0 if $T1 - $T0 < 2.0 else 1)"; then
+    ok "本地校验失败不等待 context_token"
+else
+    bad "本地校验前错误地等待了 context_token"
+fi
+check_log "无会话本地校验失败不发 HTTP 请求" '
+import os, sys
+sys.exit(0 if not [l for l in open(os.environ["LOG"]) if l.strip()] else 1)
+'
+stop_mock
+
+echo "== 13k. daemon 刷新会话后 media 直接复用最新 context_token =="
+SCRIPT_DAEMON_MEDIA="$WORK/script_daemon_media.json"
+cat >"$SCRIPT_DAEMON_MEDIA" <<'EOF'
+[
+  {"json": {"ret": 0, "get_updates_buf": "buf-dm", "msgs": [
+    {"message_type": 1, "from_user_id": "wxid_media_1",
+     "context_token": "ctx-media-daemon", "item_list": []}
+  ]}},
+  {"delay_ms": 3000, "json": {"ret": 0, "msgs": []}}
+]
+EOF
+start_mock script ok confirmed "$SCRIPT_DAEMON_MEDIA" full_url ok
+export WXPUSH_CONF_DIR="$WORK/c13k"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-media-stale wxid_media_1
+start_daemon --poll-timeout 5
+check_updates "daemon 收到消息并继续长轮询" 2 100
+assert_conf "ilink.context_token=ctx-media-daemon" "daemon 写入最新 context_token"
+run send --image "$MEDIA_DIR/pic.png"
+assert_rc 0 "daemon 运行期间 media 发送成功"
+check_log "daemon 刷新后 media 使用最新 context_token 且不重复上传" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+up = [e for e in es if e["path"].endswith("/getuploadurl")]
+cdn = [e for e in es if e["path"].endswith("/c2c/upload")]
+snd = [e for e in es if e["path"].endswith("/sendmessage")]
+sys.exit(0 if len(up) == 1 and len(cdn) == 1 and len(snd) == 1
+         and snd[0]["body"]["msg"]["context_token"] == "ctx-media-daemon" else 1)
+'
+stop_daemon
 stop_mock
 
 echo

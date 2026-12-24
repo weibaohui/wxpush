@@ -9,6 +9,9 @@
  * 刷新与重试各最多一次，绝不循环。
  * 缺少 context_token 时由 wx_send_ensure_context 在总等待窗口内循环
  * 长轮询（与 bind 共用实现，见 wait.c）。
+ *
+ * 媒体消息复用同一套发送/刷新策略：上传只做一次，业务失败重发同一个
+ * 已上传的 CDN 引用，不重复上传。
  */
 #include "send.h"
 
@@ -35,15 +38,31 @@ static const char *jstr(yyjson_val *obj, const char *key)
     return (v != NULL && yyjson_is_str(v)) ? yyjson_get_str(v) : NULL;
 }
 
-/* 读取响应里的 ret，缺省视为 0 */
-static int json_ret(yyjson_doc *doc)
+/* 读取响应里的整数；不存在或类型不符返回 0 */
+static int jint(yyjson_val *obj, const char *key)
 {
-    yyjson_val *v = yyjson_obj_get(yyjson_doc_get_root(doc), "ret");
+    yyjson_val *v = yyjson_obj_get(obj, key);
     return (v != NULL && yyjson_is_int(v)) ? (int)yyjson_get_int(v) : 0;
 }
 
+/* 构造 CDNMedia 引用：aes_key 按官方发送端做法为 base64(hex 字符串) */
+static yyjson_mut_val *build_media_ref(yyjson_mut_doc *md,
+                                       const WxSendItem *item)
+{
+    yyjson_mut_val *media = yyjson_mut_obj(md);
+
+    yyjson_mut_obj_add_str(md, media, "encrypt_query_param",
+                           item->encrypt_query_param != NULL
+                               ? item->encrypt_query_param
+                               : "");
+    yyjson_mut_obj_add_str(md, media, "aes_key",
+                           item->aes_key_b64 != NULL ? item->aes_key_b64 : "");
+    yyjson_mut_obj_add_int(md, media, "encrypt_type", 1);
+    return media;
+}
+
 /* 构造 sendmessage 报文；字段缺一不可，否则服务端不投递 */
-static char *build_send_body(const WxConf *c, const char *text)
+static char *build_send_body(const WxConf *c, const WxSendItem *item)
 {
     const char *ver = c->channel_version[0] != '\0' ? c->channel_version
                                                     : WXPUSH_CHANNEL_VERSION;
@@ -51,10 +70,10 @@ static char *build_send_body(const WxConf *c, const char *text)
     yyjson_mut_val *root;
     yyjson_mut_val *msg;
     yyjson_mut_val *items;
-    yyjson_mut_val *item;
-    yyjson_mut_val *text_item;
+    yyjson_mut_val *it;
     yyjson_mut_val *base_info;
     char client_id[33];
+    char lenbuf[32];
     char *body;
 
     if (md == NULL) {
@@ -63,8 +82,7 @@ static char *build_send_body(const WxConf *c, const char *text)
     root = yyjson_mut_obj(md);
     msg = yyjson_mut_obj(md);
     items = yyjson_mut_arr(md);
-    item = yyjson_mut_obj(md);
-    text_item = yyjson_mut_obj(md);
+    it = yyjson_mut_obj(md);
     base_info = yyjson_mut_obj(md);
     wx_rand_hex(client_id, 16);
 
@@ -76,10 +94,82 @@ static char *build_send_body(const WxConf *c, const char *text)
     yyjson_mut_obj_add_int(md, msg, "message_state", 2);
     yyjson_mut_obj_add_str(md, msg, "context_token", c->context_token);
     yyjson_mut_obj_add_val(md, msg, "item_list", items);
-    yyjson_mut_arr_add_val(items, item);
-    yyjson_mut_obj_add_int(md, item, "type", 1);
-    yyjson_mut_obj_add_val(md, item, "text_item", text_item);
-    yyjson_mut_obj_add_str(md, text_item, "text", text);
+    yyjson_mut_arr_add_val(items, it);
+    yyjson_mut_obj_add_int(md, it, "type", item->type);
+
+    switch (item->type) {
+    case WX_ITEM_TEXT: {
+        yyjson_mut_val *text_item = yyjson_mut_obj(md);
+
+        yyjson_mut_obj_add_val(md, it, "text_item", text_item);
+        yyjson_mut_obj_add_str(md, text_item, "text",
+                               item->text != NULL ? item->text : "");
+        break;
+    }
+    case WX_ITEM_IMAGE: {
+        yyjson_mut_val *image_item = yyjson_mut_obj(md);
+
+        yyjson_mut_obj_add_val(md, it, "image_item", image_item);
+        yyjson_mut_obj_add_val(md, image_item, "media",
+                               build_media_ref(md, item));
+        yyjson_mut_obj_add_int(md, image_item, "mid_size", item->cipher_size);
+        break;
+    }
+    case WX_ITEM_VOICE: {
+        yyjson_mut_val *voice_item = yyjson_mut_obj(md);
+
+        yyjson_mut_obj_add_val(md, it, "voice_item", voice_item);
+        yyjson_mut_obj_add_val(md, voice_item, "media",
+                               build_media_ref(md, item));
+        if (item->encode_type > 0) {
+            yyjson_mut_obj_add_int(md, voice_item, "encode_type",
+                                   item->encode_type);
+        }
+        if (item->sample_rate > 0) {
+            yyjson_mut_obj_add_int(md, voice_item, "sample_rate",
+                                   item->sample_rate);
+        }
+        if (item->bits_per_sample > 0) {
+            yyjson_mut_obj_add_int(md, voice_item, "bits_per_sample",
+                                   item->bits_per_sample);
+        }
+        if (item->playtime_ms > 0) {
+            yyjson_mut_obj_add_int(md, voice_item, "playtime",
+                                   item->playtime_ms);
+        }
+        break;
+    }
+    case WX_ITEM_FILE: {
+        yyjson_mut_val *file_item = yyjson_mut_obj(md);
+
+        snprintf(lenbuf, sizeof(lenbuf), "%lld", item->raw_size);
+        yyjson_mut_obj_add_val(md, it, "file_item", file_item);
+        yyjson_mut_obj_add_val(md, file_item, "media",
+                               build_media_ref(md, item));
+        yyjson_mut_obj_add_str(md, file_item, "file_name",
+                               item->file_name != NULL ? item->file_name : "");
+        yyjson_mut_obj_add_str(md, file_item, "len", lenbuf);
+        break;
+    }
+    case WX_ITEM_VIDEO: {
+        yyjson_mut_val *video_item = yyjson_mut_obj(md);
+
+        yyjson_mut_obj_add_val(md, it, "video_item", video_item);
+        yyjson_mut_obj_add_val(md, video_item, "media",
+                               build_media_ref(md, item));
+        yyjson_mut_obj_add_int(md, video_item, "video_size",
+                               item->cipher_size);
+        if (item->play_length_ms > 0) {
+            yyjson_mut_obj_add_int(md, video_item, "play_length",
+                                   item->play_length_ms);
+        }
+        break;
+    }
+    default:
+        yyjson_mut_doc_free(md);
+        return NULL;
+    }
+
     yyjson_mut_obj_add_val(md, root, "msg", msg);
     yyjson_mut_obj_add_val(md, root, "base_info", base_info);
     yyjson_mut_obj_add_str(md, base_info, "channel_version", ver);
@@ -90,23 +180,33 @@ static char *build_send_body(const WxConf *c, const char *text)
 }
 
 /* 发送一次已构造好的报文，失败时填 err */
-static int post_message(WxConf *c, const char *body, char *err, size_t errlen)
+static int post_message(WxConf *c, const char *body, int *has_message_id,
+                        char *err, size_t errlen)
 {
     yyjson_doc *doc = NULL;
+    yyjson_val *root;
+    yyjson_val *mid;
     int ret;
+    int errcode;
 
+    if (has_message_id != NULL) {
+        *has_message_id = 0;
+    }
     if (wx_ilink_post_json(c, "ilink/bot/sendmessage", body, 20000, &doc, err,
                            errlen) != 0) {
         return POST_ERROR;
     }
-    ret = json_ret(doc);
-    if (ret == -14) {
+    root = yyjson_doc_get_root(doc);
+    ret = jint(root, "ret");
+    errcode = jint(root, "errcode");
+    if (ret == -14 || errcode == -14) {
         snprintf(err, errlen, "bot_token 已失效（ret=-14）");
         yyjson_doc_free(doc);
         return POST_TOKEN;
     }
-    if (ret != 0) {
-        const char *emsg = jstr(yyjson_doc_get_root(doc), "errmsg");
+    if (ret != 0 || (errcode != 0 && errcode != -14)) {
+        const char *emsg = jstr(root, "errmsg");
+
         if (ret == -2) {
             char age[48];
             long long age_ms;
@@ -126,12 +226,26 @@ static int post_message(WxConf *c, const char *body, char *err, size_t errlen)
                      "发送失败：ret=-2 errmsg=%s（通常是 context_token "
                      "缺失或已过期；当前凭据%s）",
                      emsg != NULL ? emsg : "", age);
+        } else if (errcode != 0 && errcode != ret) {
+            snprintf(err, errlen,
+                     "发送失败：ret=%d errcode=%d errmsg=%s", ret, errcode,
+                     emsg != NULL ? emsg : "");
         } else {
             snprintf(err, errlen, "发送失败：ret=%d errmsg=%s", ret,
                      emsg != NULL ? emsg : "");
         }
         yyjson_doc_free(doc);
         return POST_API_FAIL;
+    }
+    mid = yyjson_obj_get(root, "message_id");
+    if (has_message_id != NULL && mid != NULL) {
+        if (yyjson_is_str(mid) && yyjson_get_str(mid)[0] != '\0') {
+            *has_message_id = 1;
+        } else if (yyjson_is_uint(mid) && yyjson_get_uint(mid) != 0) {
+            *has_message_id = 1;
+        } else if (yyjson_is_sint(mid) && yyjson_get_sint(mid) != 0) {
+            *has_message_id = 1;
+        }
     }
     yyjson_doc_free(doc);
     return POST_OK;
@@ -171,8 +285,13 @@ static int reload_shared_conf(WxConf *c, char *err, size_t errlen)
     return 0;
 }
 
-/* 发送单条文本；业务失败时刷新 token 并重发一次 */
-int wx_ilink_send(WxConf *c, const char *text, char *err, size_t errlen)
+int wx_send_prepare(WxConf *c, char *err, size_t errlen)
+{
+    return reload_shared_conf(c, err, errlen);
+}
+
+int wx_send_item(WxConf *c, const WxSendItem *item, int *has_message_id,
+                 char *err, size_t errlen)
 {
     char sent_bot[WX_TOKEN_MAX];
     char sent_user[WX_WXID_MAX];
@@ -180,18 +299,21 @@ int wx_ilink_send(WxConf *c, const char *text, char *err, size_t errlen)
     char *body;
     int rc;
 
+    if (has_message_id != NULL) {
+        *has_message_id = 0;
+    }
     if (reload_shared_conf(c, err, errlen) != 0) {
         return WX_ILINK_ERR;
     }
     snprintf(sent_bot, sizeof(sent_bot), "%s", c->bot_token);
     snprintf(sent_user, sizeof(sent_user), "%s", c->to_user_id);
     snprintf(sent_context, sizeof(sent_context), "%s", c->context_token);
-    body = build_send_body(c, text);
+    body = build_send_body(c, item);
     if (body == NULL) {
         snprintf(err, errlen, "构造发送请求失败");
         return WX_ILINK_ERR;
     }
-    rc = post_message(c, body, err, errlen);
+    rc = post_message(c, body, has_message_id, err, errlen);
     free(body);
     if (rc == POST_OK) {
         return WX_ILINK_OK;
@@ -237,12 +359,12 @@ int wx_ilink_send(WxConf *c, const char *text, char *err, size_t errlen)
                 return WX_ILINK_ERR;
             }
         }
-        body = build_send_body(c, text);
+        body = build_send_body(c, item);
         if (body == NULL) {
             snprintf(err, errlen, "构造发送请求失败");
             return WX_ILINK_ERR;
         }
-        rc = post_message(c, body, err, errlen);
+        rc = post_message(c, body, has_message_id, err, errlen);
         free(body);
         if (rc == POST_OK) {
             return WX_ILINK_OK;
@@ -260,6 +382,17 @@ int wx_ilink_send(WxConf *c, const char *text, char *err, size_t errlen)
         }
         return WX_ILINK_ERR;
     }
+}
+
+/* 发送单条文本；业务失败时刷新 token 并重发一次 */
+int wx_ilink_send(WxConf *c, const char *text, char *err, size_t errlen)
+{
+    WxSendItem item;
+
+    memset(&item, 0, sizeof(item));
+    item.type = WX_ITEM_TEXT;
+    item.text = text;
+    return wx_send_item(c, &item, NULL, err, errlen);
 }
 
 /* 按 4000 字节上限切分并逐条发送 */

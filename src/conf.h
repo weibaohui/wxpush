@@ -25,6 +25,16 @@ typedef struct {
     char path[WX_PATH_MAX_]; /* 配置文件完整路径 */
 } WxConf;
 
+/* 一次 getupdates 响应带来的增量更新（字符串指针仅在合并调用期间有效） */
+typedef struct {
+    int has_context; /* 1 表示响应带来了新的用户消息凭据 */
+    const char *to_user_id;
+    const char *context_token;
+    long long context_token_at;
+    int has_buf; /* 1 表示响应带有 get_updates_buf */
+    const char *get_updates_buf;
+} WxConfPollUpdate;
+
 /*
  * 解析配置目录：优先环境变量 WXPUSH_CONF_DIR，否则 ~/.config/wxpush。
  * out 需至少 WX_PATH_MAX_ 字节；返回 0 成功。
@@ -36,6 +46,19 @@ int wx_conf_load(WxConf *c);
 
 /* 以 0600 权限原子写回配置；返回 0 成功 */
 int wx_conf_save(const WxConf *c);
+
+/*
+ * 把一次 getupdates 响应合并进磁盘最新配置（而不是整体覆盖）：
+ *   - base_url / bot_token 等非会话字段保留 disk 最新值；
+ *   - context_token / context_token_at / to_user_id 仅在 has_context 且
+ *     响应时间戳 >= disk->context_token_at 时采用；
+ *   - get_updates_buf 仅在 disk 当前游标仍等于本次请求发出的 sent_buf
+ *     时推进到响应游标（CAS），否则保留 disk 游标以免回退或覆盖更新游标。
+ * merged 可与 disk 指向同一对象。
+ */
+void wx_conf_merge_poll(WxConf *merged, const WxConf *disk,
+                        const char *sent_buf,
+                        const WxConfPollUpdate *update);
 
 /*
  * 获取配置文件旁的独占锁，协调 login 与 getupdates 的读取/提交。

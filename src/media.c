@@ -952,7 +952,7 @@ static int send_caption(WxConf *c, const char *caption)
     while (off < total) {
         size_t n = wx_utf8_clip(caption + off, total - off, WXPUSH_MAX_TEXT);
         char chunk[WXPUSH_MAX_TEXT + 1];
-        char err[512] = "";
+        char err[1024] = "";
         WxSendItem item;
         int rc;
 

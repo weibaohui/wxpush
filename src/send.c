@@ -18,18 +18,64 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "ilink.h"
 #include "third_party/yyjson/yyjson.h"
 #include "util.h"
 
 #define EXIT_ERR 1
+#define SEND_NET_ATTEMPTS 3
+#define SEND_NET_RETRY_MS 300L
+#define SEND_REFRESH_TIMEOUT_MS 40000L
 
 /* post_message 的返回状态 */
 #define POST_OK 0
 #define POST_API_FAIL 1
 #define POST_ERROR (-1)
 #define POST_TOKEN (-2)
+
+/* 毫秒级睡眠，兼容 C99 + POSIX */
+static void sleep_ms(long ms)
+{
+    struct timespec ts;
+
+    if (ms <= 0) {
+        return;
+    }
+    ts.tv_sec = (time_t)(ms / 1000);
+    ts.tv_nsec = (long)((ms % 1000) * 1000000L);
+    nanosleep(&ts, NULL);
+}
+
+/* 仅传输层网络错误才重试；HTTP 4xx/5xx、业务失败和 token 失效都不重试 */
+static int is_transport_error(const char *err)
+{
+    static const char NET_PREFIX[] = "网络错误：";
+
+    if (err == NULL || err[0] == '\0') {
+        return 0;
+    }
+    return strncmp(err, NET_PREFIX, sizeof(NET_PREFIX) - 1) == 0 ||
+           strcmp(err, "请求超时") == 0;
+}
+
+static void format_transport_error(char *out, size_t cap, const char *raw,
+                                   int attempts)
+{
+    const char *base = raw;
+
+    if (raw == NULL || raw[0] == '\0') {
+        base = "网络错误：请求失败";
+    } else if (strcmp(raw, "请求超时") == 0) {
+        base = "网络错误：请求超时（curl code=28）";
+    }
+    if (attempts > 1) {
+        snprintf(out, cap, "%s（已尝试 %d 次）", base, attempts);
+    } else {
+        snprintf(out, cap, "%s", base);
+    }
+}
 
 /* 从 JSON 对象取字符串字段，不存在或类型不符返回 NULL */
 static const char *jstr(yyjson_val *obj, const char *key)
@@ -180,8 +226,8 @@ static char *build_send_body(const WxConf *c, const WxSendItem *item)
 }
 
 /* 发送一次已构造好的报文，失败时填 err */
-static int post_message(WxConf *c, const char *body, int *has_message_id,
-                        char *err, size_t errlen)
+static int post_message_once(WxConf *c, const char *body, int *has_message_id,
+                             char *err, size_t errlen)
 {
     yyjson_doc *doc = NULL;
     yyjson_val *root;
@@ -251,6 +297,35 @@ static int post_message(WxConf *c, const char *body, int *has_message_id,
     return POST_OK;
 }
 
+/* 传输层网络错误做有界重试；API 业务/协议错误和 token 失效立即返回 */
+static int post_message(WxConf *c, const char *body, int *has_message_id,
+                        char *err, size_t errlen)
+{
+    char last[512] = "";
+    int attempt;
+
+    for (attempt = 1; attempt <= SEND_NET_ATTEMPTS; attempt++) {
+        int rc = post_message_once(c, body, has_message_id, last,
+                                   sizeof(last));
+
+        if (rc != POST_ERROR) {
+            snprintf(err, errlen, "%s", last);
+            return rc;
+        }
+        if (!is_transport_error(last) || attempt == SEND_NET_ATTEMPTS) {
+            format_transport_error(err, errlen, last,
+                                   is_transport_error(last) ? attempt : 1);
+            return rc;
+        }
+        fprintf(stderr,
+                "警告：发送请求网络失败：%s（%d/%d 次，稍后重试）\n", last,
+                attempt, SEND_NET_ATTEMPTS);
+        sleep_ms(SEND_NET_RETRY_MS);
+    }
+    snprintf(err, errlen, "%s", last);
+    return POST_ERROR;
+}
+
 static int conf_has_session(const WxConf *c)
 {
     return c->bot_token[0] != '\0' && c->to_user_id[0] != '\0' &&
@@ -290,6 +365,110 @@ int wx_send_prepare(WxConf *c, char *err, size_t errlen)
     return reload_shared_conf(c, err, errlen);
 }
 
+/*
+ * 刷新会话凭据：getupdates 遇到传输层网络错误时有界重试，
+ * 总耗时仍受原来的 40 秒刷新窗口约束。
+ */
+static int poll_refresh_with_retry(WxConf *c, int *got, char *err,
+                                   size_t errlen)
+{
+    long long deadline = wx_now_ms() + SEND_REFRESH_TIMEOUT_MS;
+    char last[512] = "";
+    int attempt;
+
+    *got = 0;
+    for (attempt = 1; attempt <= SEND_NET_ATTEMPTS; attempt++) {
+        long remaining = (long)(deadline - wx_now_ms());
+        int rc;
+
+        if (remaining <= 0) {
+            snprintf(err, errlen, "刷新会话凭据超时");
+            return WX_ILINK_TIMEOUT;
+        }
+        rc = wx_ilink_poll(c, remaining, got, NULL, last, sizeof(last));
+        if (rc != WX_ILINK_ERR || !is_transport_error(last) ||
+            attempt == SEND_NET_ATTEMPTS) {
+            if (rc == WX_ILINK_ERR && is_transport_error(last) &&
+                attempt > 1) {
+                format_transport_error(err, errlen, last, attempt);
+            } else {
+                snprintf(err, errlen, "%s", last);
+            }
+            return rc;
+        }
+        {
+            long backoff = SEND_NET_RETRY_MS * attempt;
+            long left = (long)(deadline - wx_now_ms());
+
+            if (left <= backoff) {
+                format_transport_error(err, errlen, last, attempt);
+                return rc;
+            }
+            fprintf(stderr,
+                    "警告：刷新会话凭据网络失败：%s（%d/%d 次，稍后重试）\n",
+                    last, attempt, SEND_NET_ATTEMPTS);
+            sleep_ms(backoff);
+        }
+    }
+    snprintf(err, errlen, "%s", last);
+    return WX_ILINK_ERR;
+}
+
+/* 刷新轮询为空/超时/等锁时，若磁盘已有其他进程写入的新凭据则采用 */
+static int adopt_newer_shared_conf(WxConf *c, const char *sent_bot,
+                                   const char *sent_user,
+                                   const char *sent_context)
+{
+    WxConf latest;
+
+    if (wx_conf_load(&latest) != 0) {
+        return 0;
+    }
+    if (latest.bot_token[0] != '\0' &&
+        strcmp(latest.bot_token, sent_bot) != 0) {
+        *c = latest;
+        return 1;
+    }
+    if (conf_has_session(&latest) &&
+        (strcmp(latest.to_user_id, sent_user) != 0 ||
+         strcmp(latest.context_token, sent_context) != 0)) {
+        *c = latest;
+        return 1;
+    }
+    return 0;
+}
+
+static void append_refresh_diag(char *err, size_t errlen, const char *rerr,
+                                int rrc)
+{
+    const char *detail =
+        (rerr != NULL && rerr[0] != '\0') ? rerr : "没有收到可用消息";
+    size_t used = strlen(err);
+
+    if (used >= errlen) {
+        return;
+    }
+    if (is_transport_error(detail)) {
+        snprintf(err + used, errlen - used,
+                 "；刷新会话凭据失败：%s。请检查网络/DNS、base_url 或 daemon "
+                 "日志后重试",
+                 detail);
+    } else if (rrc == WX_ILINK_LOCK_TIMEOUT) {
+        snprintf(err + used, errlen - used,
+                 "；刷新会话凭据失败：%s。请检查是否有其它 wxpush 进程长期"
+                 "占用配置锁",
+                 detail);
+    } else if (rrc == WX_ILINK_ERR) {
+        snprintf(err + used, errlen - used,
+                 "；刷新会话凭据失败：%s（协议或服务端业务错误）", detail);
+    } else {
+        snprintf(err + used, errlen - used,
+                 "；刷新会话凭据失败：%s。请在微信里给 ClawBot 发一条消息，"
+                 "并检查 daemon 日志是否有 DNS/网络错误",
+                 detail);
+    }
+}
+
 int wx_send_item(WxConf *c, const WxSendItem *item, int *has_message_id,
                  char *err, size_t errlen)
 {
@@ -319,7 +498,7 @@ int wx_send_item(WxConf *c, const WxSendItem *item, int *has_message_id,
         return WX_ILINK_OK;
     }
     if (rc == POST_ERROR) {
-        return WX_ILINK_ERR; /* 网络/HTTP 错误不重试 */
+        return WX_ILINK_ERR; /* 传输重试已耗尽或 HTTP/协议错误 */
     }
     if (rc == POST_TOKEN) {
         return WX_ILINK_TOKEN_EXPIRED;
@@ -328,50 +507,53 @@ int wx_send_item(WxConf *c, const WxSendItem *item, int *has_message_id,
     /* 业务失败：完整刷新一次，拿到新 token 后重发一次 */
     {
         char rerr[512] = "";
+        char second_err[512] = "";
         int got = 0;
-        int rrc = wx_ilink_poll(c, 40000, &got, NULL, rerr, sizeof(rerr));
+        int rrc = poll_refresh_with_retry(c, &got, rerr, sizeof(rerr));
+        int creds_changed;
+        int refreshed;
 
         if (rrc == WX_ILINK_TOKEN_EXPIRED) {
             snprintf(err, errlen, "bot_token 已失效（ret=-14）");
             return WX_ILINK_TOKEN_EXPIRED;
         }
-        {
-            int creds_changed =
-                strcmp(c->bot_token, sent_bot) != 0 ||
-                strcmp(c->to_user_id, sent_user) != 0 ||
-                strcmp(c->context_token, sent_context) != 0;
-            int refreshed = (rrc == WX_ILINK_OK && got) ||
-                            ((rrc == WX_ILINK_NO_MSG || rrc == WX_ILINK_TIMEOUT) &&
-                             creds_changed);
-
-            if (!refreshed) {
-                if (strstr(err, "ret=-2") != NULL) {
-                    size_t used = strlen(err);
-
-                    if (used < errlen) {
-                        snprintf(err + used, errlen - used,
-                                 "；刷新会话凭据失败：%s。请在微信里给 "
-                                 "ClawBot 发一条消息，并检查 daemon 日志是否有 "
-                                 "DNS/网络错误",
-                                 rerr[0] != '\0' ? rerr : "没有收到可用消息");
-                    }
-                }
-                return WX_ILINK_ERR;
+        creds_changed = strcmp(c->bot_token, sent_bot) != 0 ||
+                        strcmp(c->to_user_id, sent_user) != 0 ||
+                        strcmp(c->context_token, sent_context) != 0;
+        refreshed = (rrc == WX_ILINK_OK && got);
+        if (!refreshed &&
+            (rrc == WX_ILINK_NO_MSG || rrc == WX_ILINK_TIMEOUT ||
+             rrc == WX_ILINK_LOCK_TIMEOUT || rrc == WX_ILINK_OK)) {
+            if (creds_changed ||
+                adopt_newer_shared_conf(c, sent_bot, sent_user,
+                                        sent_context)) {
+                refreshed = 1;
             }
+        }
+        if (!refreshed) {
+            append_refresh_diag(err, errlen, rerr, rrc);
+            return WX_ILINK_ERR;
         }
         body = build_send_body(c, item);
         if (body == NULL) {
             snprintf(err, errlen, "构造发送请求失败");
             return WX_ILINK_ERR;
         }
-        rc = post_message(c, body, has_message_id, err, errlen);
+        rc = post_message(c, body, has_message_id, second_err,
+                          sizeof(second_err));
         free(body);
         if (rc == POST_OK) {
             return WX_ILINK_OK;
         }
+        if (rc == POST_ERROR) {
+            snprintf(err, errlen, "刷新后重发失败：%s", second_err);
+            return WX_ILINK_ERR;
+        }
         if (rc == POST_TOKEN) {
+            snprintf(err, errlen, "%s", second_err);
             return WX_ILINK_TOKEN_EXPIRED;
         }
+        snprintf(err, errlen, "%s", second_err);
         if (rc == POST_API_FAIL && strstr(err, "ret=-2") != NULL) {
             size_t used = strlen(err);
 
@@ -404,7 +586,7 @@ int wx_send_text(WxConf *c, const char *text)
 
     do {
         size_t n = wx_utf8_clip(text + off, total - off, WXPUSH_MAX_TEXT);
-        char err[512] = "";
+        char err[1024] = "";
         char *chunk;
         int rc;
 
@@ -446,7 +628,7 @@ int wx_send_text(WxConf *c, const char *text)
  */
 int wx_send_ensure_context(WxConf *c)
 {
-    char err[512] = "";
+    char err[1024] = "";
     int got = 0;
     int rc;
 

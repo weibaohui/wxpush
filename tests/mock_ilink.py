@@ -9,11 +9,13 @@
   MOCK_UPDATES  getupdates 行为：message（默认）/ empty / expired / error /
                 script（按 MOCK_UPDATES_SCRIPT 的顺序逐次响应，之后重复最后一步）
   MOCK_UPDATES_SCRIPT  script 模式的 JSON 文件路径或 JSON 字符串，元素为
-                {"delay_ms": 可选延迟毫秒, "json": 响应对象, "status": 可选状态码}
+                {"delay_ms": 可选延迟毫秒, "json": 响应对象,
+                 "status": 可选状态码, "drop": 可选 true（直接断开连接）}
   MOCK_SEND     sendmessage 行为：ok（默认）/ error / prepare / expired /
                 http500 / fail-once（第一次返错，之后成功）/
                 fail-once-media / prepare-once / prepare-once-media /
-                no-message-id / empty / errcode
+                no-message-id / empty / errcode / drop（始终断开）/
+                drop-once（首次断开，之后成功）/ drop-twice（前两次断开）
   MOCK_SEND_WAIT_UPDATES  fail-once 首次失败前等待的 getupdates 序号（可选）
   MOCK_QR       get_qrcode_status 行为：confirmed（默认）/ expired / wait
   MOCK_UPLOAD   getuploadurl 行为：full_url（默认）/ upload_param / no_url /
@@ -158,6 +160,9 @@ class Handler(BaseHTTPRequestHandler):
         delay_ms = step.get("delay_ms", 0)
         if delay_ms:
             time.sleep(delay_ms / 1000.0)
+        if step.get("drop"):
+            self.close_connection = True
+            return
         payload = step.get("json", {"ret": 0, "msgs": []})
         self._send_json(payload, status=step.get("status", 200))
 
@@ -388,6 +393,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ret": -14, "errmsg": "token expired"})
             elif SEND_MODE == "http500":
                 self._send_raw("server down")
+            elif SEND_MODE in ("drop", "drop-once", "drop-twice"):
+                with LOG_LOCK:
+                    SEND_COUNT += 1
+                    n = SEND_COUNT
+                if (
+                    SEND_MODE == "drop"
+                    or (SEND_MODE == "drop-once" and n == 1)
+                    or (SEND_MODE == "drop-twice" and n <= 2)
+                ):
+                    self.close_connection = True
+                    return
+                self._send_success()
             else:
                 self._send_success()
             return

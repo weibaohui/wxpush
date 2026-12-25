@@ -20,6 +20,8 @@
 
 #define DEFAULT_BASE "https://ilinkai.weixin.qq.com/"
 #define APP_ID "bot"
+/* 读取快照/合并写回时等待配置锁的上限；长轮询期间不持锁 */
+#define POLL_LOCK_TIMEOUT_MS 5000L
 
 /* 一次请求需要的头字符串及其指针数组 */
 typedef struct {
@@ -166,8 +168,9 @@ static const char *json_errmsg(yyjson_doc *doc)
     return s != NULL ? s : "";
 }
 
-/* 从响应 msgs 里挑最后一条真人用户消息，更新 context_token 等字段 */
-static int take_message(WxConf *c, yyjson_val *root)
+/* 从响应 msgs 里挑最后一条真人用户消息，提取 context_token 等字段 */
+static int take_message(yyjson_val *root, char *to_user, size_t user_cap,
+                        char *context, size_t ctx_cap, long long *token_at)
 {
     yyjson_val *msgs = yyjson_obj_get(root, "msgs");
     size_t idx, n;
@@ -193,9 +196,9 @@ static int take_message(WxConf *c, yyjson_val *root)
         if (from == NULL || from[0] == '\0' || ctx == NULL || ctx[0] == '\0') {
             continue;
         }
-        snprintf(c->to_user_id, sizeof(c->to_user_id), "%s", from);
-        snprintf(c->context_token, sizeof(c->context_token), "%s", ctx);
-        c->context_token_at = wx_now_ms();
+        snprintf(to_user, user_cap, "%s", from);
+        snprintf(context, ctx_cap, "%s", ctx);
+        *token_at = wx_now_ms();
         return 1;
     }
     return 0;
@@ -215,6 +218,17 @@ static long json_longpoll_timeout_ms(yyjson_val *root)
     return 0;
 }
 
+/* 计算单次临界区的有界锁等待；轮询预算更小时以预算为准 */
+static long poll_lock_timeout_ms(long budget_remaining_ms)
+{
+    long wait = POLL_LOCK_TIMEOUT_MS;
+
+    if (budget_remaining_ms >= 0 && budget_remaining_ms < wait) {
+        wait = budget_remaining_ms;
+    }
+    return wait;
+}
+
 /* 拉一次 getupdates */
 int wx_ilink_poll(WxConf *c, long timeout_ms, int *got, long *next_poll_ms,
                   char *err, size_t errlen)
@@ -225,50 +239,80 @@ int wx_ilink_poll(WxConf *c, long timeout_ms, int *got, long *next_poll_ms,
     yyjson_mut_val *base_info;
     yyjson_doc *doc = NULL;
     WxConf shared;
+    WxConf disk;
+    WxConf merged;
+    WxConfPollUpdate update;
+    char sent_cursor[WX_BUF_MAX];
+    char new_user[WX_WXID_MAX] = "";
+    char new_context[WX_CTX_MAX] = "";
+    char new_buf[WX_BUF_MAX] = "";
+    long long new_context_at = 0;
+    long lock_wait;
+    long request_timeout;
+    long long deadline;
     int lock_fd = -1;
+    int lock_rc;
     char *body;
     const char *buf;
     int ret;
     int found;
+    int has_buf = 0;
     int timed_out = 0;
 
     if (next_poll_ms != NULL) {
         *next_poll_ms = 0;
     }
     *got = 0;
+    if (err != NULL && errlen > 0) {
+        err[0] = '\0';
+    }
 
+    if (timeout_ms <= 0) {
+        timeout_ms = 35000L;
+    }
+    deadline = wx_now_ms() + (long long)timeout_ms;
+
+    /*
+     * 短临界区 1：只读取最新配置快照，拿到本次要发出的游标后立即解锁。
+     * HTTP 长轮询期间绝不持有 conf.ini.lock。
+     */
     {
-        long long started = wx_now_ms();
-        int lock_rc = wx_conf_lock(c->path, timeout_ms > 0 ? timeout_ms : 0,
-                                   &lock_fd);
+        long long remaining = deadline - wx_now_ms();
 
-        if (lock_rc == 1) {
-            snprintf(err, errlen, "等待会话锁超时");
-            return WX_ILINK_LOCK_TIMEOUT;
-        }
-        if (lock_rc != 0) {
-            snprintf(err, errlen, "无法锁定会话状态：%s", strerror(errno));
-            return WX_ILINK_ERR;
-        }
-        timeout_ms -= (long)(wx_now_ms() - started);
-        if (timeout_ms <= 0) {
-            wx_conf_unlock(&lock_fd);
-            snprintf(err, errlen, "等待会话锁超时");
-            return WX_ILINK_LOCK_TIMEOUT;
-        }
+        lock_wait = poll_lock_timeout_ms(remaining > 0 ? (long)remaining : 0);
+    }
+    lock_rc = wx_conf_lock(c->path, lock_wait, &lock_fd);
+    if (lock_rc == 1) {
+        snprintf(err, errlen,
+                 "等待会话配置锁超时（%ld 毫秒；可能有其它 wxpush 进程正在"
+                 "写入配置）",
+                 lock_wait);
+        return WX_ILINK_LOCK_TIMEOUT;
+    }
+    if (lock_rc != 0) {
+        snprintf(err, errlen, "无法锁定会话配置：%s", strerror(errno));
+        return WX_ILINK_ERR;
     }
     if (wx_conf_load(&shared) != 0 ||
         (shared.bot_token[0] == '\0' && c->bot_token[0] != '\0')) {
         shared = *c;
     }
+    wx_conf_unlock(&lock_fd);
+
+    snprintf(sent_cursor, sizeof(sent_cursor), "%s", shared.get_updates_buf);
     *c = shared;
     ver = c->channel_version[0] != '\0' ? c->channel_version
                                         : WXPUSH_CHANNEL_VERSION;
 
+    request_timeout = (long)(deadline - wx_now_ms());
+    if (request_timeout <= 0) {
+        snprintf(err, errlen, "等待配置快照后长轮询预算已耗尽");
+        return WX_ILINK_TIMEOUT;
+    }
+
     md = yyjson_mut_doc_new(NULL);
     if (md == NULL) {
         snprintf(err, errlen, "内存不足，无法构造请求");
-        wx_conf_unlock(&lock_fd);
         return WX_ILINK_ERR;
     }
     root = yyjson_mut_obj(md);
@@ -281,14 +325,12 @@ int wx_ilink_poll(WxConf *c, long timeout_ms, int *got, long *next_poll_ms,
     yyjson_mut_doc_free(md);
     if (body == NULL) {
         snprintf(err, errlen, "构造请求失败");
-        wx_conf_unlock(&lock_fd);
         return WX_ILINK_ERR;
     }
 
     if (api_call(c, c->base_url, "POST", "ilink/bot/getupdates", body,
-                 timeout_ms, &doc, &timed_out, err, errlen) != 0) {
+                 request_timeout, &doc, &timed_out, err, errlen) != 0) {
         free(body);
-        wx_conf_unlock(&lock_fd);
         return timed_out ? WX_ILINK_TIMEOUT : WX_ILINK_ERR;
     }
     free(body);
@@ -300,25 +342,55 @@ int wx_ilink_poll(WxConf *c, long timeout_ms, int *got, long *next_poll_ms,
     if (ret == -14) {
         snprintf(err, errlen, "bot_token 已失效（ret=-14）");
         yyjson_doc_free(doc);
-        wx_conf_unlock(&lock_fd);
         return WX_ILINK_TOKEN_EXPIRED;
     }
     if (ret != 0) {
         snprintf(err, errlen, "getupdates 失败：ret=%d errmsg=%s", ret,
                  json_errmsg(doc));
         yyjson_doc_free(doc);
-        wx_conf_unlock(&lock_fd);
         return WX_ILINK_ERR;
     }
 
     buf = jstr(yyjson_doc_get_root(doc), "get_updates_buf");
     if (buf != NULL) {
-        snprintf(c->get_updates_buf, sizeof(c->get_updates_buf), "%s", buf);
+        has_buf = 1;
+        snprintf(new_buf, sizeof(new_buf), "%s", buf);
     }
-    found = take_message(c, yyjson_doc_get_root(doc));
+    found = take_message(yyjson_doc_get_root(doc), new_user,
+                         sizeof(new_user), new_context, sizeof(new_context),
+                         &new_context_at);
     yyjson_doc_free(doc);
+    doc = NULL;
 
-    if (wx_conf_save(c) != 0) {
+    /*
+     * 短临界区 2：重新读取磁盘最新配置，按时间戳与游标 CAS 合并后写回。
+     * 旧内存快照不会整体覆盖并发进程刚写入的新凭据或新游标。
+     */
+    lock_wait = POLL_LOCK_TIMEOUT_MS;
+    lock_rc = wx_conf_lock(c->path, lock_wait, &lock_fd);
+    if (lock_rc == 1) {
+        snprintf(err, errlen,
+                 "写回会话状态时等待会话配置锁超时（%ld 毫秒）", lock_wait);
+        return WX_ILINK_LOCK_TIMEOUT;
+    }
+    if (lock_rc != 0) {
+        snprintf(err, errlen, "无法锁定会话配置写回：%s", strerror(errno));
+        return WX_ILINK_ERR;
+    }
+    if (wx_conf_load(&disk) != 0) {
+        disk = *c;
+        fprintf(stderr, "警告：无法读取最新会话配置，按当前快照合并\n");
+    }
+    memset(&update, 0, sizeof(update));
+    update.has_context = found;
+    update.to_user_id = new_user;
+    update.context_token = new_context;
+    update.context_token_at = new_context_at;
+    update.has_buf = has_buf;
+    update.get_updates_buf = new_buf;
+    wx_conf_merge_poll(&merged, &disk, sent_cursor, &update);
+    *c = merged;
+    if (wx_conf_save(&merged) != 0) {
         fprintf(stderr, "警告：无法保存会话游标\n");
     }
     wx_conf_unlock(&lock_fd);

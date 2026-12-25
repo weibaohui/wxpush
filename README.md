@@ -86,6 +86,11 @@ iLink 协议不允许 bot 凭空主动推送：每条下行消息都必须携带
 `ret == -14` 表示登录凭据 `bot_token` 已失效，此时直接提示重新运行
 `wxpush login`，不再重试。
 
+`sendmessage` 与刷新用的 `getupdates` 若遇到传输层网络错误（DNS 解析失败、连接
+失败、超时），最多尝试 3 次、每次间隔 300 毫秒；API 业务错误、`ret=-14` 以及
+HTTP 4xx/5xx 协议错误不重试。最终失败会区分网络/DNS 诊断（含 `curl code`）、
+`token` 失效、`ret=-2` 凭据过期与协议/业务错误。
+
 配置里没有 `context_token` 时是另一条路径：`send` 会提示你先在微信里给 ClawBot
 发一条消息，并在默认 60 秒的总等待窗口内反复长轮询来获取凭据（与 `bind`
 共用同一套循环，见上文「bind 的等待策略」）。
@@ -108,13 +113,19 @@ iLink 协议不允许 bot 凭空主动推送：每条下行消息都必须携带
 - `ret == -14`（`bot_token` 失效）打印提示重新运行 `wxpush login` 并以
   非 0 退出码结束。
 
-`daemon` 与 `send` 通过配置文件共享会话状态：`getupdates` 使用独立锁
-文件串行化，每次轮询前重新读取最新状态，每次成功后写回游标与
-`context_token`；`send` 每次发送前也会重新读取 daemon 刚写回的凭据，避免
-长期运行的 daemon 与 CLI 使用不同快照。等待锁的时间计入 bind/send 的总超时
-预算；`login` 同样在配置锁内合并最新游标，避免覆盖并发会话状态。若轮询已
-取得凭据但暂时无法落盘，本次 `send` 仍使用内存中的新凭据。`context_token`
-由服务端按时间限制，建议约 100 秒内使用；`status` 会标出已经陈旧的凭据。
+`daemon` 与 `send` 通过配置文件共享会话状态：`getupdates` 只在**请求前读取
+快照**与**响应后合并写回**两个极短的临界区持有配置锁，HTTP 长轮询期间不持锁，
+因此 daemon 正在 35 秒长轮询时，其他进程仍可立即取得 `conf.ini.lock`；`send`
+在 `ret=-2` 后触发的刷新也不会被 daemon 阻塞。写回时以磁盘最新配置为基础合并：
+`context_token` / `context_token_at` / `to_user_id` 仅在新时间戳不旧于磁盘时
+采用，`get_updates_buf` 仅在磁盘游标仍等于本次请求发出的游标时推进（CAS，不会
+回退或覆盖更新游标），`bot_token` 等其它字段保留磁盘最新值，避免旧快照整体
+覆盖并发写入。`send` 每次发送前也会重新读取 daemon 刚写回的凭据；若刷新轮询
+为空/超时但磁盘已有其它进程写入的新凭据，仍会采用共享新凭据重发。等待锁的
+时间计入 bind/send 的总超时预算，单次临界区等待上限 5 秒；`login` 同样在配置
+锁内合并最新游标。若轮询已取得凭据但暂时无法落盘，本次 `send` 仍使用内存中的
+新凭据。`context_token` 由服务端按时间限制，建议约 100 秒内使用；`status` 会
+标出已经陈旧的凭据。
 
 ## 命令
 
@@ -208,9 +219,10 @@ iLink 协议要求一条 `sendmessage` 只包含一个 item，`[text_item, image
   5xx、网络错误、超时、缺少 `x-encrypted-param` 最多尝试 3 次，默认单次超时
   120 秒（`WXPUSH_UPLOAD_TIMEOUT_MS`），重试间隔 1 秒
   （`WXPUSH_UPLOAD_RETRY_MS`）。
-- `sendmessage`：沿用文字发送策略。业务失败时完整刷新一次 `getupdates`，
-  然后用刷新后的 `context_token` 重发**同一个已上传 CDN 引用**，不会重复上传；
-  `ret=-14` 不刷新、不重试。
+- `sendmessage`：沿用文字发送策略，传输层网络错误最多重试 3 次（间隔 300 毫秒），
+  HTTP 4xx/5xx 与业务错误不重试。业务失败时完整刷新一次 `getupdates`（刷新同样
+  只对传输错误做有界重试），然后用刷新后的 `context_token` 重发**同一个已上传
+  CDN 引用**，不会重复上传；`ret=-14` 不刷新、不重试。
 - 服务端未返回 `message_id` 时退出码仍为 0，但 stderr 会提示消息可能未实际投递。
 
 ### 与 daemon 的协作
@@ -219,7 +231,8 @@ iLink 协议要求一条 `sendmessage` 只包含一个 item，`[text_item, image
 直接复用 daemon 刚刷新的 `context_token` / `to_user_id`；每条 `sendmessage`
 前还会再次读取配置。因此长期运行 `wxpush daemon` 时，CLI 媒体发送不会使用
 过期快照。若媒体消息业务失败并触发刷新，重发时复用已上传的 CDN 引用，
-不会再次加密上传。
+不会再次加密上传。daemon 的长轮询期间不持有配置锁，因此媒体发送触发
+`ret=-2` 刷新时也不会等待 daemon 长轮询结束。
 
 ### 实测限制与已知问题
 
@@ -231,8 +244,9 @@ iLink 协议要求一条 `sendmessage` 只包含一个 item，`[text_item, image
   205,808 字节后 POST，CDN 返回 HTTP 200 且 `x-encrypted-param` 非空（488 字符），
   与 mock 自测覆盖的流程一致。
 - 真实客户端投递需要有效的 `context_token`（先由用户给 ClawBot 发消息）。
-  若缓存凭据已过期且常驻 daemon 正持有长轮询锁，`send` 的自动刷新可能等待锁
-  超时；此时先给 ClawBot 发一条消息让 daemon 写入新凭据，再重试媒体发送即可。
+  若长期没有新消息，缓存凭据仍可能过期；此时给 ClawBot 发一条消息让 daemon
+  刷新凭据，或重试发送即可。`send` 的刷新与重发都受有界时间约束，不会被
+  daemon 的长轮询阻塞。
 - 图片上传前只校验本地 magic；不同微信版本对 GIF/WebP/BMP 的展示可能不同，
   日常建议使用 PNG/JPG。
 - 视频建议使用 H.264 + AAC 的 MP4；微信客户端可能二次压缩或转码。非 MP4 容器
@@ -358,10 +372,12 @@ launchctl load ~/Library/LaunchAgents/com.example.wxpush.daemon.plist
   请求；检查文件格式或调整 `WXPUSH_MEDIA_MAX_BYTES`。
 - **`ret=-3 errmsg=...` 之类**：业务失败，stderr 会原样打印 `ret` 与 `errmsg`。
 - **`ret=-2 errmsg=prepare failed`**：通常是 `context_token` 缺失或已过期。
-  stderr 会同时显示该凭据的刷新时间；`send` 会尝试刷新一次，若仍失败会提示
-  在微信里给 ClawBot 发一条新消息并检查 daemon 日志中的 DNS/网络错误。
+  stderr 会同时显示该凭据的刷新时间；`send` 会尝试刷新一次（传输错误有界重试），
+  若仍失败会区分网络/DNS、凭据过期和服务端错误，并提示在微信里给 ClawBot 发
+  一条新消息。
 - **`网络错误：Couldn't resolve host name（curl code=6...）`**：DNS 解析失败。
-  检查网络、DNS 或 `ilink.base_url`；daemon 会自动重试，恢复后继续轮询。
+  检查网络、DNS 或 `ilink.base_url`；`send` 对传输错误最多尝试 3 次，daemon
+  会按既有节流自动重试，恢复后继续轮询。
 - **终端二维码显示错位**：换等宽字体；或 `wxpush login --png /tmp/qr.png`
   在 macOS 上导出 PNG 并自动打开。
 
@@ -405,9 +421,13 @@ make clean
 二维码字符与行宽；daemon 的连续空响应无等待、客户端超时立即重发且无警告、
 `longpolling_timeout_ms` 更新超时、失败重试与退避、`-14` 退出、收到消息后
 写入 `context_token`、空响应也落盘游标、daemon 长时间运行后 send 采用最新
-凭据、daemon 与 send 并发时串行刷新、等待锁受总窗口约束、daemon 刷新后
-send 的轮询为空仍使用共享新凭据重试、login 合并并发配置、未落盘凭据发送、
-未来时间戳诊断。媒体部分覆盖 MD5/AES-128-ECB/PKCS#7 向量与往返、
+凭据、daemon 与 send 并发时合并写回、等待锁受总窗口约束、daemon 刷新后
+send 的轮询为空仍使用共享新凭据重试、长轮询期间不持锁（并发进程可立即取锁、
+send 在 daemon 长轮询时完成刷新重发）、`ret=-2` 刷新成功后新凭据落盘、
+sendmessage/刷新传输错误有界重试与持续失败诊断、`ret=-2` 叠加网络失败诊断、
+旧快照晚写回不覆盖新凭据且游标 CAS 不回退、daemon 传输错误按既有节流恢复、
+login 合并并发配置、未落盘凭据发送、未来时间戳诊断，以及独立的
+`conf_merge_check` 合并单元测试。媒体部分覆盖 MD5/AES-128-ECB/PKCS#7 向量与往返、
 `getuploadurl` 字段、上传密文解密还原、图片/音频/视频/原生语音 item 字段、
 标题与 stdin 说明的文字先发、`upload_param` 回退与 URL 编码、
 `WXPUSH_CDN_BASE` 覆盖、CDN 4xx/5xx/超时/缺头与 3 次重试、`getuploadurl`

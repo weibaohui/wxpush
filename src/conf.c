@@ -282,6 +282,36 @@ int wx_conf_load(WxConf *c)
     return 0;
 }
 
+void wx_conf_merge_poll(WxConf *merged, const WxConf *disk,
+                        const char *sent_buf,
+                        const WxConfPollUpdate *update)
+{
+    WxConf out;
+
+    if (merged == NULL || disk == NULL) {
+        return;
+    }
+    out = *disk;
+    if (update != NULL) {
+        if (update->has_context && update->to_user_id != NULL &&
+            update->context_token != NULL &&
+            update->context_token_at >= disk->context_token_at) {
+            set_field(out.to_user_id, sizeof(out.to_user_id),
+                      update->to_user_id);
+            set_field(out.context_token, sizeof(out.context_token),
+                      update->context_token);
+            out.context_token_at = update->context_token_at;
+        }
+        if (update->has_buf && update->get_updates_buf != NULL &&
+            sent_buf != NULL &&
+            strcmp(disk->get_updates_buf, sent_buf) == 0) {
+            set_field(out.get_updates_buf, sizeof(out.get_updates_buf),
+                      update->get_updates_buf);
+        }
+    }
+    *merged = out;
+}
+
 void wx_conf_check_perms(const char *path)
 {
     struct stat st;

@@ -113,6 +113,14 @@ static int cmd_bind(int argc, char **argv)
         fprintf(stderr, "bot_token 已失效，请重新运行 wxpush login\n");
         return EXIT_ERR;
     }
+    if (rc == WX_ILINK_UNCOMMITTED) {
+        fprintf(stderr,
+                "已收到消息，但会话状态未能提交到磁盘：%s\n"
+                "恢复责任：请稍后重新运行 wxpush bind；若服务端不再重放"
+                "这条消息，请在微信里给 ClawBot 再发一条消息后重新绑定。\n",
+                err);
+        return EXIT_ERR;
+    }
     if (rc == WX_ILINK_ERR) {
         fprintf(stderr, "绑定失败：%s\n", err);
         return EXIT_ERR;

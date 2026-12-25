@@ -63,10 +63,18 @@ iLink 服务端对 `getupdates` 的挂起时长并不固定：同样一次请求
   不会因为一次抖动直接失败；
 - 窗口结束仍没有消息时，提示「没有收到消息：请先在微信里给 ClawBot
   发一条任意消息」并以退出码 1 结束；
+- 若已收到消息，但写回 `conf.ini` 时等待配置锁超时或配置不可写，则单独报告
+  「已收到消息，但会话状态未能提交到磁盘」并以退出码 1 结束，不再误报为
+  「没有收到消息」。此时凭据只存在于该进程内存，恢复责任是稍后重新运行
+  `wxpush bind`；若服务端不再重放这条消息，需要在微信里给 ClawBot 再发一条
+  消息后重新绑定；
 - `ret == -14` 仍然立即失败，提示重新运行 `wxpush login`。
 
 `send` 在没有 `context_token` 时走的是同一套循环，因此同样能扛住超过
-35 秒的服务端挂起，`send` 的其余发送策略不变。
+35 秒的服务端挂起。若此路径已收到消息但因写回锁超时/配置不可写而未能落盘，
+`send` 会给出警告并继续使用当前进程内存中的凭据完成本次发送；该凭据只对本次
+命令有效，其他命令或重启后仍需稍后重新运行 `wxpush bind`（服务端不重放时需让
+用户再发一条消息）。
 
 ## 为什么必须先给 ClawBot 发一条消息
 
@@ -81,15 +89,30 @@ iLink 协议不允许 bot 凭空主动推送：每条下行消息都必须携带
 
 `wxpush send` 默认直接用配置里缓存的 `context_token` 发送，发送前不做任何
 `getupdates`，因此没有额外延迟。只有当服务端返回 `ret != 0` 时，才会完整拉一次
-`getupdates`（最多 40 秒）刷新会话凭据，并重发一次；仍然失败就以退出码 1 结束，
-并在 stderr 打印 `ret` 与 `errmsg`。刷新和重试都只做一次，不会循环。
+`getupdates`（默认最多 40 秒，可用 `WXPUSH_REFRESH_TIMEOUT_MS` 调整）刷新会话
+凭据，并重发一次；仍然失败就以退出码 1 结束，并在 stderr 打印 `ret` 与
+`errmsg`。刷新和重试都只做一次，不会循环。
 `ret == -14` 表示登录凭据 `bot_token` 已失效，此时直接提示重新运行
 `wxpush login`，不再重试。
 
-`sendmessage` 与刷新用的 `getupdates` 若遇到传输层网络错误（DNS 解析失败、连接
-失败、超时），最多尝试 3 次、每次间隔 300 毫秒；API 业务错误、`ret=-14` 以及
-HTTP 4xx/5xx 协议错误不重试。最终失败会区分网络/DNS 诊断（含 `curl code`）、
-`token` 失效、`ret=-2` 凭据过期与协议/业务错误。
+刷新失败不一定意味着没有可用凭据：只要刷新期间内存里已载入**同一会话**的新凭据，
+或磁盘上已有其它进程写入的同一会话新凭据，`send` 就会采用新凭据重发一次。该规则
+同样适用于刷新 `getupdates` 返回网络错误、HTTP 4xx/5xx、业务 `ret != 0`、长轮询
+超时或等锁超时的情况；确实没有更新凭据时才失败，避免用同一份过期凭据无效重发。
+
+重发前会核对当前 `bot_token` 与 `to_user_id` 是否仍与首次发送时一致，只把同一
+登录主体和收件人的 `context_token` 更新当作继续原发送的依据。若刷新期间并发
+`login` 或其它流程把共享配置切换到了另一个 `bot_token`/`to_user_id`，或者刷新
+响应/磁盘上的收件人已变化、凭据不完整，`send` 会明确报错「刷新期间登录会话已
+切换……原内容未重发」并停止，不会把原内容改发给新会话。
+
+`sendmessage` 与刷新用的 `getupdates` 若遇到连接/DNS/传输中断等网络错误，最多
+尝试 3 次、每次间隔 300 毫秒；API 业务错误、`ret=-14` 以及 HTTP 4xx/5xx
+协议错误不重试。`sendmessage` 的请求体一旦已上传，客户端等待超时不会自动重试，
+因为服务端可能已经处理并投递成功，重试会产生重复提醒；错误里会明确提示
+“请求体已上传，服务端可能已处理”并保留 `curl code=28`。刷新 `getupdates` 的
+正常长轮询超时只表示本轮没有新消息，不按网络错误处理。最终失败会区分网络/DNS
+诊断（含 `curl code`）、`token` 失效、`ret=-2` 凭据过期与协议/业务错误。
 
 配置里没有 `context_token` 时是另一条路径：`send` 会提示你先在微信里给 ClawBot
 发一条消息，并在默认 60 秒的总等待窗口内反复长轮询来获取凭据（与 `bind`
@@ -110,6 +133,10 @@ HTTP 4xx/5xx 协议错误不重试。最终失败会区分网络/DNS 诊断（�
   只有请求体已发出后的等待超时才视为正常长轮询空响应；
 - 每次成功响应都会原子保存最新 `get_updates_buf`，恢复后日志会提示已继续
   长轮询；
+- 若已收到消息但写回锁超时/配置不可写，打印「已收到消息，但会话状态未保存到
+  磁盘」警告并短暂等待后继续；该更新只保留在进程内存，其他命令或重启后不可见，
+  恢复责任同 `bind`（稍后重新运行 `wxpush bind`，服务端不重放时让用户再发一条
+  消息）；
 - `ret == -14`（`bot_token` 失效）打印提示重新运行 `wxpush login` 并以
   非 0 退出码结束。
 
@@ -121,11 +148,15 @@ HTTP 4xx/5xx 协议错误不重试。最终失败会区分网络/DNS 诊断（�
 采用，`get_updates_buf` 仅在磁盘游标仍等于本次请求发出的游标时推进（CAS，不会
 回退或覆盖更新游标），`bot_token` 等其它字段保留磁盘最新值，避免旧快照整体
 覆盖并发写入。`send` 每次发送前也会重新读取 daemon 刚写回的凭据；若刷新轮询
-为空/超时但磁盘已有其它进程写入的新凭据，仍会采用共享新凭据重发。等待锁的
-时间计入 bind/send 的总超时预算，单次临界区等待上限 5 秒；`login` 同样在配置
-锁内合并最新游标。若轮询已取得凭据但暂时无法落盘，本次 `send` 仍使用内存中的
-新凭据。`context_token` 由服务端按时间限制，建议约 100 秒内使用；`status` 会
-标出已经陈旧的凭据。
+为空/超时/出错但内存或磁盘已有其它进程写入的同一会话新凭据，仍会采用共享新凭据
+重发；会话身份变化时不重发。
+等待锁的时间计入 bind/send 的总超时预算：读快照临界区受单次轮询预算约束，
+写回临界区单次最多等 5 秒，并收敛到 bind/send 总窗口或刷新窗口的剩余时间；
+daemon 没有总窗口，写回仍保留最多 5 秒等待。`login` 同样在配置锁内合并最新
+游标。若轮询已取得凭据但因写回锁超时或保存失败暂时无法落盘，本次 `send` 仍会
+使用内存中的新凭据重发并提示未落盘；`bind` 会明确区分「已收到但未提交」与
+「未收到消息」并说明恢复责任；`daemon` 会打印警告后继续轮询。`context_token`
+由服务端按时间限制，建议约 100 秒内使用；`status` 会标出已经陈旧的凭据。
 
 ## 命令
 
@@ -219,10 +250,12 @@ iLink 协议要求一条 `sendmessage` 只包含一个 item，`[text_item, image
   5xx、网络错误、超时、缺少 `x-encrypted-param` 最多尝试 3 次，默认单次超时
   120 秒（`WXPUSH_UPLOAD_TIMEOUT_MS`），重试间隔 1 秒
   （`WXPUSH_UPLOAD_RETRY_MS`）。
-- `sendmessage`：沿用文字发送策略，传输层网络错误最多重试 3 次（间隔 300 毫秒），
-  HTTP 4xx/5xx 与业务错误不重试。业务失败时完整刷新一次 `getupdates`（刷新同样
-  只对传输错误做有界重试），然后用刷新后的 `context_token` 重发**同一个已上传
-  CDN 引用**，不会重复上传；`ret=-14` 不刷新、不重试。
+- `sendmessage`：沿用文字发送策略，连接/DNS/传输中断等网络错误最多重试 3 次
+  （间隔 300 毫秒），HTTP 4xx/5xx 与业务错误不重试。请求体已上传后的客户端超时
+  不自动重试，避免重复投递。业务失败时完整刷新一次 `getupdates`（刷新同样只对
+  网络错误做有界重试，只要内存或磁盘已有新凭据就采用），然后用刷新后的
+  `context_token` 重发**同一个已上传 CDN 引用**，不会重复上传；`ret=-14`
+  不刷新、不重试。
 - 服务端未返回 `message_id` 时退出码仍为 0，但 stderr 会提示消息可能未实际投递。
 
 ### 与 daemon 的协作
@@ -332,6 +365,12 @@ launchctl load ~/Library/LaunchAgents/com.example.wxpush.daemon.plist
 
 环境变量：
 
+所有毫秒级超时/退避环境变量（下表带 `_MS` 的项，`WXPUSH_MEDIA_MAX_BYTES`
+除外）均有 24 小时上限（86400000 毫秒）；未设置、非数字、尾随字符、溢出或
+越界的值会回退默认值，避免截止时间溢出。`WXPUSH_SEND_TIMEOUT_MS`、
+`WXPUSH_REFRESH_TIMEOUT_MS`、`WXPUSH_API_TIMEOUT_MS`、
+`WXPUSH_UPLOAD_TIMEOUT_MS`、`WXPUSH_UPLOAD_RETRY_MS` 要求正数。
+
 - `WXPUSH_CONF_DIR`：覆盖配置目录（自测用）
 - `WXPUSH_ILINK_BASE`：覆盖接口地址（切换网关或联调 mock）
 - `WXPUSH_CDN_BASE`：覆盖媒体 CDN 基础地址
@@ -339,6 +378,10 @@ launchctl load ~/Library/LaunchAgents/com.example.wxpush.daemon.plist
   `--poll-timeout` 优先）
 - `WXPUSH_BIND_WAIT_MS`：bind / send 等凭据的总等待窗口（毫秒，默认 60000；
   `bind --wait` 优先，主要用于自测）
+- `WXPUSH_SEND_TIMEOUT_MS`：`sendmessage` 单次请求超时（毫秒，默认 20000）；
+  请求体已上传后的超时不会自动重试
+- `WXPUSH_REFRESH_TIMEOUT_MS`：业务失败后刷新 `getupdates` 的总窗口（毫秒，
+  默认 40000）
 - `WXPUSH_RETRY_MS` / `WXPUSH_BACKOFF_MS`：失败重试 / 退避等待毫秒数
   （默认 2000 / 30000；仅用于长轮询与 daemon，`WXPUSH_BACKOFF_MS` 仅 daemon
   使用，主要用于自测）
@@ -361,6 +404,13 @@ launchctl load ~/Library/LaunchAgents/com.example.wxpush.daemon.plist
 - **`还没登录，请先运行 wxpush login`**：配置里没有 `bot_token`。
 - **`没有收到消息：请先在微信里给 ClawBot 发一条任意消息`**：
   缺少 `context_token`，这是协议限制，不是 bug。
+- **`已收到消息，但会话状态未能提交到磁盘`**：`bind`/`send` 已收到新会话凭据，
+  但写回 `conf.ini` 时等待配置锁超时或配置不可写，凭据只保留在当前进程内存。
+  稍后重新运行 `wxpush bind` 重试持久化；若服务端不再重放原消息，需在微信里再给
+  ClawBot 发一条消息。
+- **`发送失败：刷新期间登录会话已切换……原内容未重发`**：刷新期间共享配置中的
+  `bot_token` 或 `to_user_id` 已变化。为防原内容误发给新会话，本次不重发；确认
+  当前登录和收件人后重新运行 `wxpush send`。
 - **`获取上传地址失败：ret=... errmsg=...（可能是媒体权限...）`**：
   `getuploadurl` 业务失败；检查登录态、会话是否过期、账号是否具备媒体权限或
   是否触发频率限制。`ret=-14` 需要重新运行 `wxpush login`。
@@ -373,11 +423,15 @@ launchctl load ~/Library/LaunchAgents/com.example.wxpush.daemon.plist
 - **`ret=-3 errmsg=...` 之类**：业务失败，stderr 会原样打印 `ret` 与 `errmsg`。
 - **`ret=-2 errmsg=prepare failed`**：通常是 `context_token` 缺失或已过期。
   stderr 会同时显示该凭据的刷新时间；`send` 会尝试刷新一次（传输错误有界重试），
-  若仍失败会区分网络/DNS、凭据过期和服务端错误，并提示在微信里给 ClawBot 发
-  一条新消息。
+  只要刷新期间内存或磁盘已有新凭据就采用并重发一次；若仍失败会区分网络/DNS、
+  长轮询未收到新消息、凭据过期和服务端错误，并提示在微信里给 ClawBot 发一条
+  新消息。
 - **`网络错误：Couldn't resolve host name（curl code=6...）`**：DNS 解析失败。
   检查网络、DNS 或 `ilink.base_url`；`send` 对传输错误最多尝试 3 次，daemon
   会按既有节流自动重试，恢复后继续轮询。
+- **`发送请求超时：请求体已上传，服务端可能已处理...`**：`sendmessage` 已发出
+  请求但客户端未等到响应；服务端可能已投递成功，为避免重复提醒不会自动重试。
+  可先确认微信是否已收到，再决定是否重新发送。
 - **终端二维码显示错位**：换等宽字体；或 `wxpush login --png /tmp/qr.png`
   在 macOS 上导出 PNG 并自动打开。
 
@@ -425,6 +479,10 @@ make clean
 send 的轮询为空仍使用共享新凭据重试、长轮询期间不持锁（并发进程可立即取锁、
 send 在 daemon 长轮询时完成刷新重发）、`ret=-2` 刷新成功后新凭据落盘、
 sendmessage/刷新传输错误有界重试与持续失败诊断、`ret=-2` 叠加网络失败诊断、
+刷新返回 `ret=-5`/HTTP 500 时采用内存或磁盘新凭据重发、无新凭据时不重发并
+保留协议错误诊断、刷新返回 `-14` 不重发、刷新长轮询超时按未收到新消息诊断、
+sendmessage 上传后超时不自动重试、刷新退避约 300 毫秒、
+写回锁等待收敛到 bind 总窗口且超时后 send 仍用内存新凭据重发、
 旧快照晚写回不覆盖新凭据且游标 CAS 不回退、daemon 传输错误按既有节流恢复、
 login 合并并发配置、未落盘凭据发送、未来时间戳诊断，以及独立的
 `conf_merge_check` 合并单元测试。媒体部分覆盖 MD5/AES-128-ECB/PKCS#7 向量与往返、

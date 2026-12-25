@@ -2,6 +2,8 @@
  * cli_check.c —— 自测 CLI 注册/分发层：嵌套子命令继承 --help、
  * 缺失/未知子命令报错，以及帮助请求不会触发业务处理函数。
  */
+#define _POSIX_C_SOURCE 200809L
+
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -9,21 +11,29 @@
 #include "cli.h"
 
 static int calls = 0;
+static const char *last_flag_value = NULL;
 
 static int leaf_handler(const WxCliCommand *cmd, const char *path, int argc,
                         char **argv)
 {
+    int i;
+
     (void)cmd;
     (void)path;
-    (void)argc;
-    (void)argv;
     calls++;
+    last_flag_value = NULL;
+    for (i = 0; i + 1 < argc; i++) {
+        if (strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--flag") == 0) {
+            last_flag_value = argv[i + 1];
+            break;
+        }
+    }
     printf("leaf called\n");
     return 0;
 }
 
 static const WxCliOption leaf_options[] = {
-    {"--flag <value>", "示例 flag"},
+    {"-f, --flag <value>", "示例 flag"},
 };
 static const char *const leaf_examples[] = {
     "tool group leaf --flag x",
@@ -33,7 +43,7 @@ static const WxCliCommand group_children[] = {
     {
         .name = "leaf",
         .summary = "嵌套叶子命令",
-        .usage = "[--flag <value>]",
+        .usage = "[-f, --flag <value>]",
         .options = leaf_options,
         .option_count = 1,
         .examples = leaf_examples,
@@ -101,6 +111,7 @@ static RunResult capture_run(int argc, char **argv)
     dup2(fileno(out), STDOUT_FILENO);
     dup2(fileno(err), STDERR_FILENO);
     calls = 0;
+    last_flag_value = NULL;
     r.rc = wx_cli_run(&test_root, argc, argv);
     fflush(stdout);
     fflush(stderr);
@@ -141,6 +152,10 @@ int main(void)
     char *leaf_help[] = {"group", "leaf", "--help"};
     char *leaf_h[] = {"group", "leaf", "-h"};
     char *leaf_after_args[] = {"group", "leaf", "--flag", "x", "--help"};
+    char *leaf_value_help[] = {"group", "leaf", "--flag", "--help"};
+    char *leaf_value_h[] = {"group", "leaf", "-f", "-h"};
+    char *leaf_value_then_help[] = {"group", "leaf", "--flag", "--help",
+                                    "--help"};
     char *leaf_escaped[] = {"group", "leaf", "--", "--help"};
     char *no_args[] = {NULL};
     char *only_group[] = {"group"};
@@ -183,9 +198,9 @@ int main(void)
     check(has(r.out, "tool group leaf —— 嵌套叶子命令"),
           "嵌套子命令 --help 含完整路径与描述");
     check(has(r.out, "用法：") &&
-              has(r.out, "tool group leaf [--flag <value>]"),
+              has(r.out, "tool group leaf [-f, --flag <value>]"),
           "嵌套子命令 --help 含完整用法");
-    check(has(r.out, "--flag <value>") && has(r.out, "示例 flag"),
+    check(has(r.out, "-f, --flag <value>") && has(r.out, "示例 flag"),
           "嵌套子命令 --help 含 flag 说明");
     check(has(r.out, "示例：") &&
               has(r.out, "tool group leaf --flag x"),
@@ -199,6 +214,22 @@ int main(void)
     r = capture_run(5, leaf_after_args);
     check(r.rc == 0 && has(r.out, "tool group leaf ——") && calls == 0,
           "参数后出现 --help 仍只显示帮助");
+
+    r = capture_run(4, leaf_value_help);
+    check(r.rc == 0 && calls == 1 && last_flag_value != NULL &&
+              strcmp(last_flag_value, "--help") == 0 &&
+              !has(r.out, "用法："),
+          "选项值 --help 正常传给业务函数");
+
+    r = capture_run(4, leaf_value_h);
+    check(r.rc == 0 && calls == 1 && last_flag_value != NULL &&
+              strcmp(last_flag_value, "-h") == 0 &&
+              !has(r.out, "用法："),
+          "选项值 -h 正常传给业务函数");
+
+    r = capture_run(5, leaf_value_then_help);
+    check(r.rc == 0 && calls == 0 && has(r.out, "用法："),
+          "跳过选项值后仍识别后续 --help");
 
     r = capture_run(4, leaf_escaped);
     check(r.rc == 0 && calls == 1 && has(r.out, "leaf called"),

@@ -7,7 +7,11 @@
 typedef struct WxCliCommand WxCliCommand;
 
 typedef struct {
-    const char *spec; /* 展示用，如 "-t, --title <标题>" */
+    /*
+     * 展示用规格，如 "-t, --title <标题>" 或 "--image <path>"。
+     * 带 <...> 占位符表示该选项需要一个参数值，帮助扫描会跳过其值。
+     */
+    const char *spec;
     const char *desc;
 } WxCliOption;
 

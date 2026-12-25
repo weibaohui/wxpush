@@ -2926,6 +2926,9 @@ assert_err_not_has "还没登录" "send --help 不检查登录态"
 run send --image "$MEDIA_DIR/pic.png" --help
 assert_rc 0 "send --image ... --help 退出码为 0"
 assert_out_has "wxpush send ——" "send --image ... --help 输出帮助"
+run send -t x --help
+assert_rc 0 "send 选项值后的 --help 退出码为 0"
+assert_out_has "wxpush send ——" "send 选项值后的 --help 输出帮助"
 run send --bogus
 assert_rc_nonzero "有登录态时 send --bogus 退出码非 0"
 check_log "help 与未知参数不发起任何网络请求" '
@@ -2941,6 +2944,19 @@ send = [e for e in es if e["path"].endswith("/sendmessage")]
 sys.exit(0 if len(send) == 1
          and send[0]["body"]["msg"]["item_list"][0]["text_item"]["text"]
          == "--help" else 1)
+'
+run send -t --help 正文
+assert_rc 0 "send -t --help 正文 正常发送"
+assert_out_has "已发送" "标题为 --help 时输出已发送"
+run send --title -h 正文
+assert_rc 0 "send --title -h 正文 正常发送"
+assert_out_has "已发送" "标题为 -h 时输出已发送"
+check_log "send 选项值为 -h/--help 时按标题发送" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+send = [e for e in es if e["path"].endswith("/sendmessage")]
+texts = [e["body"]["msg"]["item_list"][0]["text_item"]["text"] for e in send]
+sys.exit(0 if texts == ["--help", "--help\n正文", "-h\n正文"] else 1)
 '
 stop_mock
 

@@ -16,17 +16,70 @@ static int is_help_arg(const char *arg)
     return strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0;
 }
 
-/* 在 `--` 之前出现 -h/--help 即请求帮助；`--` 之后全部视为业务参数 */
-static int args_request_help(int argc, char **argv)
+/* 在选项展示规格中查找 arg，例如 "-t, --title <标题>" 匹配 "-t" 与 "--title" */
+static int option_spec_matches(const char *spec, const char *arg)
+{
+    const char *p = spec;
+
+    if (spec == NULL || arg == NULL) {
+        return 0;
+    }
+    while (*p != '\0' && *p != '<') {
+        const char *start;
+        size_t len;
+
+        while (*p == ' ' || *p == ',') {
+            p += 1;
+        }
+        if (*p == '\0' || *p == '<') {
+            break;
+        }
+        start = p;
+        while (*p != '\0' && *p != ',' && *p != ' ' && *p != '<') {
+            p += 1;
+        }
+        len = (size_t)(p - start);
+        if (strlen(arg) == len && strncmp(arg, start, len) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 规格中的 <...> 占位符表示选项需要取值 */
+static int option_takes_value(const char *spec)
+{
+    return spec != NULL && strchr(spec, '<') != NULL;
+}
+
+/*
+ * 在 `--` 之前出现 -h/--help 即请求帮助；`--` 之后全部视为业务参数。
+ * 选项绑定的值（如 `-t --help` 中的 --help）属于选项参数，不视为帮助请求。
+ */
+static int args_request_help(const WxCliCommand *cmd, int argc, char **argv)
 {
     int i;
 
     for (i = 0; i < argc; i++) {
+        size_t k;
+
         if (strcmp(argv[i], "--") == 0) {
             return 0;
         }
         if (is_help_arg(argv[i])) {
             return 1;
+        }
+        if (cmd == NULL || cmd->options == NULL || argv[i][0] != '-') {
+            continue;
+        }
+        for (k = 0; k < cmd->option_count; k++) {
+            if (option_spec_matches(cmd->options[k].spec, argv[i])) {
+                if (option_takes_value(cmd->options[k].spec) &&
+                    i + 1 < argc) {
+                    i += 1;
+                }
+                break;
+            }
         }
     }
     return 0;
@@ -227,7 +280,7 @@ int wx_cli_run(const WxCliCommand *root, int argc, char **argv)
                                           argv[i]);
             }
         }
-        if (args_request_help(argc - i, argv + i)) {
+        if (args_request_help(cur, argc - i, argv + i)) {
             wx_cli_print_help(stdout, cur, path);
             return 0;
         }

@@ -22,6 +22,19 @@ void wx_rand_hex(char *out, size_t nbytes);
 /* 当前毫秒级 Unix 时间戳 */
 long long wx_now_ms(void);
 
+/*
+ * 环境变量超时/退避配置的合理上限（24 小时，毫秒）。
+ * 上限保证 wx_now_ms() + timeout 不会溢出 64 位有符号整数。
+ */
+#define WX_ENV_TIMEOUT_MAX_MS 86400000LL
+
+/*
+ * 读取环境变量里的毫秒数并限制在 [min_ms, max_ms] 内。
+ * 未设置、空串、非数字、尾随字符、溢出或越界时返回 def。
+ */
+long long wx_env_ms(const char *name, long long def, long long min_ms,
+                    long long max_ms);
+
 /* 就地去行尾的换行与空白字符 */
 void wx_rtrim(char *s);
 

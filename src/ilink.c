@@ -424,6 +424,14 @@ int wx_ilink_poll(WxConf *c, long timeout_ms, long long outer_deadline_ms,
                          new_context_at, has_buf, new_buf);
         wx_conf_merge_poll(&local, c, sent_cursor, &local_update);
         *c = local;
+        if (found) {
+            fprintf(stderr,
+                    "警告：%s；已收到消息，但会话状态未保存到磁盘，仅保留在"
+                    "内存中\n",
+                    err);
+            *got = 1;
+            return WX_ILINK_UNCOMMITTED;
+        }
         fprintf(stderr, "警告：%s；本轮响应仅保留在内存中\n", err);
         return lock_rc == 1 ? WX_ILINK_LOCK_TIMEOUT : WX_ILINK_ERR;
     }

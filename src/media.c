@@ -76,8 +76,9 @@ static long long env_ll(const char *name, long long def)
     if (v == NULL || v[0] == '\0') {
         return def;
     }
+    errno = 0;
     n = strtoll(v, &end, 10);
-    if (end == v || *end != '\0' || n <= 0) {
+    if (errno == ERANGE || end == v || *end != '\0' || n <= 0) {
         return def;
     }
     return n;
@@ -701,9 +702,12 @@ static int get_upload_url(const WxConf *c, int media_type, const char *filekey,
                           char **url_out, int *token_expired, char *err,
                           size_t errlen)
 {
-    long long timeout_ms = env_ll("WXPUSH_API_TIMEOUT_MS",
-                                  DEFAULT_API_TIMEOUT_MS);
-    long long retry_ms = env_ll("WXPUSH_UPLOAD_RETRY_MS", DEFAULT_RETRY_MS);
+    long long timeout_ms = wx_env_ms("WXPUSH_API_TIMEOUT_MS",
+                                     DEFAULT_API_TIMEOUT_MS, 1,
+                                     WX_ENV_TIMEOUT_MAX_MS);
+    long long retry_ms = wx_env_ms("WXPUSH_UPLOAD_RETRY_MS",
+                                   DEFAULT_RETRY_MS, 1,
+                                   WX_ENV_TIMEOUT_MAX_MS);
     const char *ver = c->channel_version[0] != '\0' ? c->channel_version
                                                     : WXPUSH_CHANNEL_VERSION;
     int attempt;
@@ -883,9 +887,12 @@ static int upload_to_cdn(const char *url, const unsigned char *cipher,
 {
     static const char *const HEADERS[] = {
         "Content-Type: application/octet-stream", "Expect:", NULL};
-    long long timeout_ms = env_ll("WXPUSH_UPLOAD_TIMEOUT_MS",
-                                  DEFAULT_UPLOAD_TIMEOUT_MS);
-    long long retry_ms = env_ll("WXPUSH_UPLOAD_RETRY_MS", DEFAULT_RETRY_MS);
+    long long timeout_ms = wx_env_ms("WXPUSH_UPLOAD_TIMEOUT_MS",
+                                     DEFAULT_UPLOAD_TIMEOUT_MS, 1,
+                                     WX_ENV_TIMEOUT_MAX_MS);
+    long long retry_ms = wx_env_ms("WXPUSH_UPLOAD_RETRY_MS",
+                                   DEFAULT_RETRY_MS, 1,
+                                   WX_ENV_TIMEOUT_MAX_MS);
     int attempt;
 
     for (attempt = 1; attempt <= UPLOAD_ATTEMPTS; attempt++) {

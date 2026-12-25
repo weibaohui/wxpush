@@ -103,6 +103,32 @@ os.replace(tmp, path)
 PY
 }
 
+# 原子改写配置中的任意字段：$1 配置路径，其余参数为 key=value
+set_conf_fields() {
+    local path="$1"
+    shift
+    python3 - "$path" "$@" <<'PY'
+import os, sys
+path = sys.argv[1]
+repl = {}
+for arg in sys.argv[2:]:
+    key, val = arg.split("=", 1)
+    repl[key] = val
+lines = []
+with open(path, encoding="utf-8") as fp:
+    for line in fp:
+        key = line.split("=", 1)[0]
+        if key in repl:
+            line = f"{key}={repl[key]}\n"
+        lines.append(line)
+tmp = path + ".new"
+with open(tmp, "w", encoding="utf-8") as fp:
+    fp.writelines(lines)
+os.chmod(tmp, 0o600)
+os.replace(tmp, path)
+PY
+}
+
 run() {
     "$BIN" "$@" >"$WORK/out" 2>"$WORK/err"
     RC=$?
@@ -421,6 +447,25 @@ sys.exit(0 if len(u) == 1 else 1)
 '
 stop_mock
 
+echo "== 2e. bind：超大等待窗口回退默认值，截止时间不溢出 =="
+start_mock message ok
+export WXPUSH_CONF_DIR="$WORK/c2e"
+write_conf "$WXPUSH_CONF_DIR" seed-token "" ""
+export WXPUSH_BIND_WAIT_MS=9223372036854775807
+T0=$(python3 -c 'import time; print(time.time())')
+run bind
+T1=$(python3 -c 'import time; print(time.time())')
+unset WXPUSH_BIND_WAIT_MS
+assert_rc 0 "超大 WXPUSH_BIND_WAIT_MS 回退默认 60 秒窗口并绑定成功"
+assert_out_has "绑定成功" "回退默认窗口后输出绑定成功"
+assert_conf "ilink.context_token=ctx-token-1" "回退默认窗口后正常写入凭据"
+if python3 -c "import sys; sys.exit(0 if $T1 - $T0 < 2.0 else 1)"; then
+    ok "有消息时立即完成，不受溢出值影响"
+else
+    bad "超大等待窗口导致 bind 等待或溢出"
+fi
+stop_mock
+
 echo "== 3. send：sendmessage 字段逐项校验 =="
 start_mock message ok
 export WXPUSH_CONF_DIR="$WORK/c3"
@@ -581,7 +626,7 @@ SCRIPT_5E="$WORK/script_5e.json"
 cat >"$SCRIPT_5E" <<'EOF'
 [
   {"json": {"ret": 0, "get_updates_buf": "buf-5e", "msgs": [
-    {"message_type": 1, "from_user_id": "wxid_user_5e",
+    {"message_type": 1, "from_user_id": "wxid_user_1",
      "context_token": "ctx-token-5e", "item_list": []}
   ]}}
 ]
@@ -593,7 +638,7 @@ run send "refresh me"
 assert_rc 0 "ret=-2 刷新后重发成功"
 assert_out_has "已发送" "ret=-2 重发成功后输出已发送"
 assert_conf "ilink.context_token=ctx-token-5e" "新 context_token 落盘"
-assert_conf "ilink.to_user_id=wxid_user_5e" "新 to_user_id 落盘"
+assert_conf "ilink.to_user_id=wxid_user_1" "同一收件人保持不变"
 assert_conf "ilink.get_updates_buf=buf-5e" "新游标落盘"
 check_log "首次 ret=-2 后刷新一次并携带新凭据重发" '
 import json, os, sys
@@ -629,7 +674,7 @@ cat >"$SCRIPT_5G" <<'EOF'
 [
   {"drop": true},
   {"json": {"ret": 0, "get_updates_buf": "buf-5g", "msgs": [
-    {"message_type": 1, "from_user_id": "wxid_user_5g",
+    {"message_type": 1, "from_user_id": "wxid_user_1",
      "context_token": "ctx-token-5g", "item_list": []}
   ]}}
 ]
@@ -651,6 +696,37 @@ sys.exit(0 if len(u) == 2 and len(s) == 2
          and s[-1]["body"]["msg"]["context_token"] == "ctx-token-5g" else 1)
 '
 check_gap 0 1 "刷新传输错误后约 300ms 重试" 0.2 1.0
+stop_mock
+
+echo "== 5g2. 刷新连续两次传输错误：退避保持约 300ms =="
+SCRIPT_5G2="$WORK/script_5g2.json"
+cat >"$SCRIPT_5G2" <<'EOF'
+[
+  {"drop": true},
+  {"drop": true},
+  {"json": {"ret": 0, "get_updates_buf": "buf-5g2", "msgs": [
+    {"message_type": 1, "from_user_id": "wxid_user_1",
+     "context_token": "ctx-token-5g2", "item_list": []}
+  ]}}
+]
+EOF
+start_mock script prepare-once confirmed "$SCRIPT_5G2"
+export WXPUSH_CONF_DIR="$WORK/c5g2"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-token-stale wxid_user_1
+run send "refresh retry twice"
+assert_rc 0 "刷新连续两次传输错误后第三次成功"
+assert_out_has "已发送" "两次退避后重发成功"
+assert_conf "ilink.context_token=ctx-token-5g2" "第三次刷新写入新凭据"
+check_log "getupdates 三次、sendmessage 失败加成功共两次" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+s = [e for e in es if e["path"].endswith("/sendmessage")]
+u = [e for e in es if e["path"].endswith("/getupdates")]
+sys.exit(0 if len(u) == 3 and len(s) == 2
+         and s[-1]["body"]["msg"]["context_token"] == "ctx-token-5g2" else 1)
+'
+check_gap 0 1 "第一次刷新重试间隔约 300ms" 0.2 1.0
+check_gap 1 2 "第二次刷新重试间隔仍约 300ms" 0.2 1.0
 stop_mock
 
 echo "== 5h. 持续传输失败：有界重试后给出可读网络诊断 =="
@@ -757,7 +833,7 @@ if wait_log_has "/sendmessage" 100; then
 else
     bad "等待首次 sendmessage 超时"
 fi
-set_conf_session "$WXPUSH_CONF_DIR/conf.ini" ctx-token-5j wxid_user_5j \
+set_conf_session "$WXPUSH_CONF_DIR/conf.ini" ctx-token-5j wxid_user_1 \
     "$(python3 -c 'import time; print(int(time.time() * 1000))')"
 wait "$SEND_PID"
 RC=$?
@@ -793,7 +869,7 @@ if wait_log_has "/getupdates" 100; then
 else
     bad "等待刷新 getupdates 超时"
 fi
-set_conf_session "$WXPUSH_CONF_DIR/conf.ini" ctx-token-5k wxid_user_5k \
+set_conf_session "$WXPUSH_CONF_DIR/conf.ini" ctx-token-5k wxid_user_1 \
     "$(python3 -c 'import time; print(int(time.time() * 1000))')"
 wait "$SEND_PID"
 RC=$?
@@ -946,6 +1022,154 @@ sys.exit(0 if len(s) == 1 and len(u) == 0 else 1)
 '
 stop_mock
 
+echo "== 5p. 刷新期间磁盘切换 bot_token：不重发原内容 =="
+SCRIPT_5P="$WORK/script_5p.json"
+cat >"$SCRIPT_5P" <<'EOF'
+[
+  {"delay_ms": 800, "status": 500, "json": {"error": "mock refresh 500"}}
+]
+EOF
+start_mock script prepare-once confirmed "$SCRIPT_5P"
+export WXPUSH_CONF_DIR="$WORK/c5p"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-token-stale wxid_user_1
+"$BIN" send "do not send to switched bot" >"$WORK/out" 2>"$WORK/err" &
+SEND_PID=$!
+if wait_log_has "/getupdates" 100; then
+    ok "刷新 getupdates 已发出"
+else
+    bad "等待刷新 getupdates 超时"
+fi
+set_conf_fields "$WXPUSH_CONF_DIR/conf.ini" \
+    "ilink.bot_token=other-bot" "ilink.context_token=ctx-other"
+wait "$SEND_PID"
+RC=$?
+assert_rc_nonzero "刷新期间切换 bot_token 时退出码非 0"
+assert_err_has "登录会话已切换" "明确提示登录会话已切换"
+assert_err_has "原内容未重发" "说明原内容未重发"
+assert_err_not_has "刷新后重发失败" "未尝试向新会话重发"
+check_log "切换 bot_token 后仍只发送一次" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+s = [e for e in es if e["path"].endswith("/sendmessage")]
+u = [e for e in es if e["path"].endswith("/getupdates")]
+sys.exit(0 if len(s) == 1 and len(u) == 1 else 1)
+'
+assert_conf "ilink.bot_token=other-bot" "未用旧凭据覆盖磁盘新 bot_token"
+stop_mock
+
+echo "== 5p2. 刷新期间磁盘切换 to_user_id：不重发原内容 =="
+SCRIPT_5P2="$WORK/script_5p2.json"
+cat >"$SCRIPT_5P2" <<'EOF'
+[
+  {"delay_ms": 800, "status": 500, "json": {"error": "mock refresh 500"}}
+]
+EOF
+start_mock script prepare-once confirmed "$SCRIPT_5P2"
+export WXPUSH_CONF_DIR="$WORK/c5p2"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-token-stale wxid_user_1
+"$BIN" send "do not send to switched user" >"$WORK/out" 2>"$WORK/err" &
+SEND_PID=$!
+if wait_log_has "/getupdates" 100; then
+    ok "刷新 getupdates 已发出"
+else
+    bad "等待刷新 getupdates 超时"
+fi
+set_conf_fields "$WXPUSH_CONF_DIR/conf.ini" \
+    "ilink.to_user_id=wxid_user_other" "ilink.context_token=ctx-other"
+wait "$SEND_PID"
+RC=$?
+assert_rc_nonzero "刷新期间切换 to_user_id 时退出码非 0"
+assert_err_has "登录会话已切换" "明确提示收件人已切换"
+assert_err_has "原内容未重发" "说明原内容未重发"
+check_log "切换 to_user_id 后仍只发送一次" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+s = [e for e in es if e["path"].endswith("/sendmessage")]
+u = [e for e in es if e["path"].endswith("/getupdates")]
+sys.exit(0 if len(s) == 1 and len(u) == 1 else 1)
+'
+assert_conf "ilink.to_user_id=wxid_user_other" "未用旧凭据覆盖磁盘新收件人"
+stop_mock
+
+echo "== 5q. 刷新响应返回不同 to_user_id：不重发原内容 =="
+SCRIPT_5Q="$WORK/script_5q.json"
+cat >"$SCRIPT_5Q" <<'EOF'
+[
+  {"json": {"ret": 0, "get_updates_buf": "buf-5q", "msgs": [
+    {"message_type": 1, "from_user_id": "wxid_user_other",
+     "context_token": "ctx-token-other", "item_list": []}
+  ]}}
+]
+EOF
+start_mock script prepare-once confirmed "$SCRIPT_5Q"
+export WXPUSH_CONF_DIR="$WORK/c5q"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-token-stale wxid_user_1
+run send "refresh returned another user"
+assert_rc_nonzero "刷新响应返回不同收件人时退出码非 0"
+assert_err_has "登录会话已切换" "明确提示收件人已变化"
+assert_err_has "原内容未重发" "说明原内容未重发"
+assert_err_not_has "刷新后重发失败" "未向新收件人重发"
+assert_conf "ilink.to_user_id=wxid_user_other" "新消息的收件人仍正常记录"
+check_log "刷新返回不同收件人后只发送一次" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+s = [e for e in es if e["path"].endswith("/sendmessage")]
+u = [e for e in es if e["path"].endswith("/getupdates")]
+sys.exit(0 if len(s) == 1 and len(u) == 1 else 1)
+'
+stop_mock
+
+echo "== 5s. 超大刷新超时值：回退默认值，截止时间不溢出 =="
+SCRIPT_5S="$WORK/script_5s.json"
+cat >"$SCRIPT_5S" <<'EOF'
+[
+  {"status": 500, "json": {"error": "mock refresh 500"}}
+]
+EOF
+start_mock script prepare confirmed "$SCRIPT_5S"
+export WXPUSH_CONF_DIR="$WORK/c5s"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-token-stale wxid_user_1
+export WXPUSH_REFRESH_TIMEOUT_MS=9223372036854775807
+T0=$(python3 -c 'import time; print(time.time())')
+run send "huge refresh timeout"
+T1=$(python3 -c 'import time; print(time.time())')
+unset WXPUSH_REFRESH_TIMEOUT_MS
+assert_rc_nonzero "超大刷新超时回退默认值并按刷新错误失败"
+assert_err_has "刷新会话凭据失败" "仍按正常刷新路径给出诊断"
+assert_err_has "HTTP 500" "透出刷新 HTTP 500"
+assert_err_not_has "登录会话已切换" "超时回退不误判为会话切换"
+if python3 -c "import sys; sys.exit(0 if $T1 - $T0 < 2.0 else 1)"; then
+    ok "超大超时未导致等待或截止时间溢出"
+else
+    bad "超大超时导致额外等待"
+fi
+check_log "超大刷新超时：只发送一次且刷新一次" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+s = [e for e in es if e["path"].endswith("/sendmessage")]
+u = [e for e in es if e["path"].endswith("/getupdates")]
+sys.exit(0 if len(s) == 1 and len(u) == 1 else 1)
+'
+stop_mock
+
+echo "== 5s2. 超大发送超时值：回退默认值并正常发送 =="
+start_mock empty ok confirmed
+export WXPUSH_CONF_DIR="$WORK/c5s2"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-token-1 wxid_user_1
+export WXPUSH_SEND_TIMEOUT_MS=9223372036854775807
+T0=$(python3 -c 'import time; print(time.time())')
+run send "huge send timeout"
+T1=$(python3 -c 'import time; print(time.time())')
+unset WXPUSH_SEND_TIMEOUT_MS
+assert_rc 0 "超大发送超时回退默认值后发送成功"
+assert_out_has "已发送" "回退默认超时后输出已发送"
+if python3 -c "import sys; sys.exit(0 if $T1 - $T0 < 2.0 else 1)"; then
+    ok "超大发送超时不影响快速响应"
+else
+    bad "超大发送超时导致额外等待"
+fi
+stop_mock
+
 echo "== 6. 无 context_token 且窗口内无消息：反复等待后提示去微信发消息 =="
 SCRIPT_6="$WORK/script_6.json"
 cat >"$SCRIPT_6" <<'EOF'
@@ -1021,6 +1245,64 @@ import json, os, sys
 es = [json.loads(l) for l in open(os.environ["LOG"])]
 s = [e for e in es if e["path"].endswith("/sendmessage")]
 sys.exit(0 if len(s) == 1 and s[0]["body"]["msg"]["context_token"] == "ctx-token-1" else 1)
+'
+stop_mock
+
+echo "== 6d. send 无凭据：已收到但写回锁超时，仍用内存凭据发送 =="
+SCRIPT_6D="$WORK/script_6d.json"
+cat >"$SCRIPT_6D" <<'EOF'
+[
+  {"delay_ms": 400, "json": {"ret": 0, "get_updates_buf": "buf-6d", "msgs": [
+    {"message_type": 1, "from_user_id": "wxid_user_1",
+     "context_token": "ctx-token-6d",
+     "item_list": [{"type": 1, "text_item": {"text": "hi"}}]}
+  ]}}
+]
+EOF
+start_mock script ok confirmed "$SCRIPT_6D"
+export WXPUSH_CONF_DIR="$WORK/c6d"
+write_conf "$WXPUSH_CONF_DIR" seed-token "" ""
+python3 - "$LOG" "$WXPUSH_CONF_DIR/conf.ini.lock" >"$WORK/lock6d.ready" <<'PY' &
+import fcntl, sys, time
+log, path = sys.argv[1], sys.argv[2]
+deadline = time.time() + 5
+while time.time() < deadline:
+    try:
+        with open(log, encoding="utf-8") as fp:
+            if "/getupdates" in fp.read():
+                break
+    except FileNotFoundError:
+        pass
+    time.sleep(0.01)
+with open(path, "a") as fp:
+    fcntl.lockf(fp, fcntl.LOCK_EX)
+    print("locked", flush=True)
+    time.sleep(3.0)
+PY
+LOCK6D_PID=$!
+export WXPUSH_BIND_WAIT_MS=1200 WXPUSH_POLL_TIMEOUT_MS=1000
+T0=$(python3 -c 'import time; print(time.time())')
+run send "send with uncommitted creds"
+T1=$(python3 -c 'import time; print(time.time())')
+unset WXPUSH_BIND_WAIT_MS WXPUSH_POLL_TIMEOUT_MS
+kill "$LOCK6D_PID" 2>/dev/null
+wait "$LOCK6D_PID" 2>/dev/null
+assert_rc 0 "凭据已收到但未提交时仍用内存凭据发送成功"
+assert_out_has "已发送" "未提交凭据完成发送后输出已发送"
+assert_err_has "已收到消息" "区分已收到消息与未收到消息"
+assert_err_has "未保存到磁盘" "说明会话状态未落盘"
+assert_err_has "仅使用当前" "说明仅使用当前进程内存凭据"
+assert_conf "ilink.context_token=" "未提交凭据未写入磁盘"
+if python3 -c "import sys; sys.exit(0 if $T1 - $T0 < 3.0 else 1)"; then
+    ok "send 等锁受总窗口约束且未阻塞"
+else
+    bad "send 等锁超出总窗口"
+fi
+check_log "send 使用刚收到但未落盘的 context_token 发送一次" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+s = [e for e in es if e["path"].endswith("/sendmessage")]
+sys.exit(0 if len(s) == 1 and s[0]["body"]["msg"]["context_token"] == "ctx-token-6d" else 1)
 '
 stop_mock
 
@@ -1280,7 +1562,7 @@ cat >"$SCRIPT_12A5" <<'EOF'
   {"delay_ms": 3000, "json": {"ret": 0,
    "get_updates_buf": "buf-daemon-stale", "msgs": []}},
   {"json": {"ret": 0, "get_updates_buf": "buf-send-12a5", "msgs": [
-    {"message_type": 1, "from_user_id": "wxid_user_12a5",
+    {"message_type": 1, "from_user_id": "wxid_user_1",
      "context_token": "ctx-token-12a5", "item_list": []}
   ]}},
   {"delay_ms": 3000, "json": {"ret": 0, "msgs": []}}
@@ -1342,7 +1624,7 @@ sys.exit(0 if ok else 1)
 '
 stop_mock
 
-echo "== 12a6. bind：写回锁等待收敛到总窗口 =="
+echo "== 12a6. bind：写回锁等待收敛到总窗口并区分已收到未提交 =="
 SCRIPT_12A6="$WORK/script_12a6.json"
 cat >"$SCRIPT_12A6" <<'EOF'
 [
@@ -1381,6 +1663,12 @@ kill "$LOCK2_PID" 2>/dev/null
 wait "$LOCK2_PID" 2>/dev/null
 assert_rc_nonzero "写回锁被占用时 bind 按总窗口失败"
 assert_err_has "写回会话状态时等待会话配置锁超时" "写回锁超时给出明确警告"
+assert_err_has "已收到消息" "区分已收到消息与未收到消息"
+assert_err_has "未保存到磁盘" "说明会话状态未落盘且仅保留在内存"
+assert_err_has "未能提交到磁盘" "bind 明确报告已收到但未提交"
+assert_err_has "重新运行 wxpush bind" "给出恢复责任说明"
+assert_err_has "再发一条消息" "说明服务端不重放时的恢复动作"
+assert_err_not_has "没有收到消息" "不再把已收到但未提交当作未收到消息"
 if python3 -c "import sys; sys.exit(0 if 1.5 <= $T1 - $T0 <= 3.0 else 1)"; then
     ok "写回锁等待收敛到 2 秒总窗口"
 else
@@ -1401,7 +1689,7 @@ cat >"$SCRIPT_12A7" <<'EOF'
 [
   {"delay_ms": 400, "json": {"ret": 0, "get_updates_buf": "buf-lock2-send",
    "msgs": [
-     {"message_type": 1, "from_user_id": "wxid_lock2_send",
+     {"message_type": 1, "from_user_id": "wxid_user_1",
       "context_token": "ctx-lock2-send", "item_list": []}
    ]}}
 ]
@@ -2306,7 +2594,7 @@ stop_mock
 
 start_mock message errcode
 export WXPUSH_CONF_DIR="$WORK/c13i4"
-write_conf "$WXPUSH_CONF_DIR" seed-token ctx-media-errcode wxid_media_1
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-media-errcode wxid_user_1
 run send --image "$MEDIA_DIR/pic.png"
 assert_rc_nonzero "媒体 sendmessage errcode 失败"
 assert_err_has "ret=0 errcode=-5 errmsg=mock errcode failure" "媒体 errcode 原样透出"

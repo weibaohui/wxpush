@@ -13,6 +13,7 @@ struct yyjson_doc;
 #define WX_ILINK_NO_MSG 1      /* getupdates 没有可用的用户消息 */
 #define WX_ILINK_TIMEOUT 2     /* 客户端长轮询超时（视为空响应） */
 #define WX_ILINK_LOCK_TIMEOUT 3 /* 等待轮询锁超出调用方超时预算 */
+#define WX_ILINK_UNCOMMITTED 4 /* 已收到消息，但会话状态未能写入磁盘 */
 #define WX_ILINK_ERR (-1)      /* 网络 / 协议错误 */
 #define WX_ILINK_TOKEN_EXPIRED (-2) /* ret == -14，需要重新登录 */
 
@@ -51,9 +52,9 @@ int wx_ilink_post_json(const WxConf *c, const char *endpoint, const char *body,
  * 否则写回锁等待收敛到该截止时间。
  * next_poll_ms 非空时写入服务端返回的 longpolling_timeout_ms（>0 才写入，
  * 否则置 0）。
- * got 置 1 表示拿到了可用消息。
+ * got 置 1 表示拿到了可用消息（包括已收到但未能落盘的 WX_ILINK_UNCOMMITTED）。
  * 返回 WX_ILINK_OK / WX_ILINK_NO_MSG / WX_ILINK_TIMEOUT /
- *      WX_ILINK_LOCK_TIMEOUT /
+ *      WX_ILINK_LOCK_TIMEOUT / WX_ILINK_UNCOMMITTED /
  *      WX_ILINK_TOKEN_EXPIRED / WX_ILINK_ERR。
  */
 int wx_ilink_poll(WxConf *c, long timeout_ms, long long outer_deadline_ms,
@@ -66,6 +67,7 @@ int wx_ilink_poll(WxConf *c, long timeout_ms, long long outer_deadline_ms,
  * 或等待会话锁超时视为空响应继续，普通错误等 2 秒重试
  * （WXPUSH_RETRY_MS 可覆盖）。
  * 返回 WX_ILINK_OK（*got == 1）、WX_ILINK_NO_MSG（窗口结束无消息）或
+ *      WX_ILINK_UNCOMMITTED（已收到消息但未能落盘，*got == 1）、
  *      WX_ILINK_TOKEN_EXPIRED（ret == -14，需重新登录）。
  */
 int wx_ilink_bind(WxConf *c, long window_ms, int *got, char *err,

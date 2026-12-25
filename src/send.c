@@ -8,12 +8,16 @@
  * 打印 ret 与 errmsg。
  * ret == -14 表示 bot_token 失效，直接提示重新登录，不重试。
  * 刷新与重试各最多一次，绝不循环。
+ * 重发前核对 bot_token / to_user_id 是否仍与首次发送一致：只有同一会话的
+ * context_token 更新才用于继续原发送；会话已切换或凭据不完整时报错不重发。
  * 缺少 context_token 时由 wx_send_ensure_context 在总等待窗口内循环
  * 长轮询（与 bind 共用实现，见 wait.c）。
  *
  * 媒体消息复用同一套发送/刷新策略：上传只做一次，业务失败重发同一个
  * 已上传的 CDN 引用，不重复上传。
  */
+#define _POSIX_C_SOURCE 200809L
+
 #include "send.h"
 
 #include <stdio.h>
@@ -48,23 +52,6 @@ static void sleep_ms(long ms)
     ts.tv_sec = (time_t)(ms / 1000);
     ts.tv_nsec = (long)((ms % 1000) * 1000000L);
     nanosleep(&ts, NULL);
-}
-
-/* 读取环境变量里的毫秒数；未设置或非法时返回 def */
-static long env_ms(const char *name, long def)
-{
-    const char *v = getenv(name);
-    char *end = NULL;
-    long n;
-
-    if (v == NULL || v[0] == '\0') {
-        return def;
-    }
-    n = strtol(v, &end, 10);
-    if (end == v || *end != '\0' || n <= 0) {
-        return def;
-    }
-    return n;
 }
 
 /*
@@ -253,8 +240,9 @@ static int post_message_once(WxConf *c, const char *body, int *has_message_id,
     yyjson_doc *doc = NULL;
     yyjson_val *root;
     yyjson_val *mid;
-    long timeout_ms = env_ms("WXPUSH_SEND_TIMEOUT_MS",
-                             DEFAULT_SEND_TIMEOUT_MS);
+    long timeout_ms = (long)wx_env_ms(
+        "WXPUSH_SEND_TIMEOUT_MS", DEFAULT_SEND_TIMEOUT_MS, 1,
+        WX_ENV_TIMEOUT_MAX_MS);
     int ret;
     int errcode;
 
@@ -361,6 +349,15 @@ static int conf_has_session(const WxConf *c)
            c->context_token[0] != '\0';
 }
 
+/* 登录主体与收件人是否仍与首次发送时一致 */
+static int session_matches(const WxConf *c, const char *bot_token,
+                           const char *to_user_id)
+{
+    return c->bot_token[0] != '\0' && c->to_user_id[0] != '\0' &&
+           strcmp(c->bot_token, bot_token) == 0 &&
+           strcmp(c->to_user_id, to_user_id) == 0;
+}
+
 /* 发送前读取 daemon 刚写回的最新会话状态，同时保留刚取得的未落盘凭据 */
 static int reload_shared_conf(WxConf *c, char *err, size_t errlen)
 {
@@ -401,8 +398,9 @@ int wx_send_prepare(WxConf *c, char *err, size_t errlen)
 static int poll_refresh_with_retry(WxConf *c, int *got, char *err,
                                    size_t errlen)
 {
-    long refresh_timeout_ms = env_ms("WXPUSH_REFRESH_TIMEOUT_MS",
-                                     DEFAULT_REFRESH_TIMEOUT_MS);
+    long refresh_timeout_ms = (long)wx_env_ms(
+        "WXPUSH_REFRESH_TIMEOUT_MS", DEFAULT_REFRESH_TIMEOUT_MS, 1,
+        WX_ENV_TIMEOUT_MAX_MS);
     long long deadline = wx_now_ms() + (long long)refresh_timeout_ms;
     char last[512] = "";
     int attempt;
@@ -446,7 +444,12 @@ static int poll_refresh_with_retry(WxConf *c, int *got, char *err,
     return WX_ILINK_ERR;
 }
 
-/* 刷新轮询为空/超时/等锁时，若磁盘已有其他进程写入的新凭据则采用 */
+/*
+ * 刷新轮询为空/超时/等锁/出错时，检查磁盘是否有其它进程写入的新凭据：
+ *   1  同一会话（bot_token/to_user_id 相同）的新 context_token，已采用；
+ *   0  没有可采用的更新；
+ *  -1  磁盘上的登录主体或收件人已切换，不能继续原发送。
+ */
 static int adopt_newer_shared_conf(WxConf *c, const char *sent_bot,
                                    const char *sent_user,
                                    const char *sent_context)
@@ -458,12 +461,14 @@ static int adopt_newer_shared_conf(WxConf *c, const char *sent_bot,
     }
     if (latest.bot_token[0] != '\0' &&
         strcmp(latest.bot_token, sent_bot) != 0) {
-        *c = latest;
-        return 1;
+        return -1;
+    }
+    if (latest.to_user_id[0] != '\0' &&
+        strcmp(latest.to_user_id, sent_user) != 0) {
+        return -1;
     }
     if (conf_has_session(&latest) &&
-        (strcmp(latest.to_user_id, sent_user) != 0 ||
-         strcmp(latest.context_token, sent_context) != 0)) {
+        strcmp(latest.context_token, sent_context) != 0) {
         *c = latest;
         return 1;
     }
@@ -489,6 +494,11 @@ static void append_refresh_diag(char *err, size_t errlen, const char *rerr,
         snprintf(err + used, errlen - used,
                  "；刷新会话凭据失败：%s。请检查是否有其它 wxpush 进程长期"
                  "占用配置锁",
+                 detail);
+    } else if (rrc == WX_ILINK_UNCOMMITTED) {
+        snprintf(err + used, errlen - used,
+                 "；刷新会话凭据失败：%s。已收到消息，但会话状态未保存到"
+                 "磁盘，仅保留在内存中；请稍后重试或重新运行 wxpush bind",
                  detail);
     } else if (is_transport_error(detail)) {
         snprintf(err + used, errlen - used,
@@ -553,22 +563,48 @@ int wx_send_item(WxConf *c, const WxSendItem *item, int *has_message_id,
         int rrc = poll_refresh_with_retry(c, &got, rerr, sizeof(rerr));
         int creds_changed;
         int refreshed;
+        int adopt_rc = 0;
 
         if (rrc == WX_ILINK_TOKEN_EXPIRED) {
             snprintf(err, errlen, "bot_token 已失效（ret=-14）");
             return WX_ILINK_TOKEN_EXPIRED;
         }
-        creds_changed = strcmp(c->bot_token, sent_bot) != 0 ||
-                        strcmp(c->to_user_id, sent_user) != 0 ||
-                        strcmp(c->context_token, sent_context) != 0;
+        /*
+         * 重发只能继续原会话：刷新期间若登录主体或收件人已切换，
+         * 不得把原内容改发给新会话。
+         */
+        if (!session_matches(c, sent_bot, sent_user)) {
+            snprintf(err, errlen,
+                     "发送失败：刷新期间登录会话已切换（bot_token 或收件人"
+                     "已变化），原内容未重发；请确认当前会话后重新运行 "
+                     "wxpush send");
+            return WX_ILINK_ERR;
+        }
+        creds_changed = strcmp(c->context_token, sent_context) != 0;
         refreshed = (rrc == WX_ILINK_OK && got);
-        if (!refreshed &&
-            (creds_changed ||
-             adopt_newer_shared_conf(c, sent_bot, sent_user, sent_context))) {
-            refreshed = 1;
+        if (!refreshed) {
+            adopt_rc = adopt_newer_shared_conf(c, sent_bot, sent_user,
+                                               sent_context);
+            if (adopt_rc < 0) {
+                snprintf(err, errlen,
+                         "发送失败：刷新期间磁盘上的登录会话已切换（"
+                         "bot_token 或收件人已变化），原内容未重发；请确认"
+                         "当前会话后重新运行 wxpush send");
+                return WX_ILINK_ERR;
+            }
+            if (adopt_rc > 0 || creds_changed) {
+                refreshed = 1;
+            }
         }
         if (!refreshed) {
             append_refresh_diag(err, errlen, rerr, rrc);
+            return WX_ILINK_ERR;
+        }
+        if (!conf_has_session(c)) {
+            snprintf(err, errlen,
+                     "发送失败：刷新后会话凭据不完整，原内容未重发；"
+                     "请在微信里给 ClawBot 发一条消息，或重新运行 "
+                     "wxpush login");
             return WX_ILINK_ERR;
         }
         body = build_send_body(c, item);
@@ -678,6 +714,17 @@ int wx_send_ensure_context(WxConf *c)
     rc = wx_ilink_bind(c, 0, &got, err, sizeof(err));
     if (rc == WX_ILINK_TOKEN_EXPIRED) {
         fprintf(stderr, "bot_token 已失效，请重新运行 wxpush login\n");
+        return -1;
+    }
+    if (rc == WX_ILINK_UNCOMMITTED) {
+        if (conf_has_session(c)) {
+            fprintf(stderr,
+                    "警告：已收到消息，但会话凭据未能保存到磁盘，仅使用当前"
+                    "进程内存中的凭据继续发送；如需其它命令或重启后使用，"
+                    "请稍后重新运行 wxpush bind\n");
+            return 0;
+        }
+        fprintf(stderr, "获取会话凭据失败：%s\n", err);
         return -1;
     }
     if (rc == WX_ILINK_ERR) {

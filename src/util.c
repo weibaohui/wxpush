@@ -4,6 +4,7 @@
  */
 #include "util.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -97,6 +98,25 @@ long long wx_now_ms(void)
     struct timeval tv;
     gettimeofday(&tv, NULL);
     return (long long)tv.tv_sec * 1000LL + (long long)(tv.tv_usec / 1000);
+}
+
+long long wx_env_ms(const char *name, long long def, long long min_ms,
+                    long long max_ms)
+{
+    const char *v = getenv(name);
+    char *end = NULL;
+    long long n;
+
+    if (v == NULL || v[0] == '\0') {
+        return def;
+    }
+    errno = 0;
+    n = strtoll(v, &end, 10);
+    if (errno == ERANGE || end == v || *end != '\0' || n < min_ms ||
+        n > max_ms) {
+        return def;
+    }
+    return n;
 }
 
 void wx_rtrim(char *s)

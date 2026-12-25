@@ -17,28 +17,12 @@
 #include <time.h>
 
 #include "ilink.h"
+#include "util.h"
 
 #define DEFAULT_POLL_TIMEOUT_MS 35000L
 #define DEFAULT_RETRY_MS 2000L
 #define DEFAULT_BACKOFF_MS 30000L
 #define MAX_CONSECUTIVE_FAILURES 3
-
-/* 读取环境变量里的毫秒数；未设置或非法时返回 def */
-static long env_ms(const char *name, long def)
-{
-    const char *v = getenv(name);
-    char *end = NULL;
-    long n;
-
-    if (v == NULL || v[0] == '\0') {
-        return def;
-    }
-    n = strtol(v, &end, 10);
-    if (end == v || *end != '\0' || n < 0) {
-        return def;
-    }
-    return n;
-}
 
 /* 毫秒级睡眠，兼容 C99 + POSIX */
 static void sleep_ms(long ms)
@@ -55,14 +39,18 @@ static void sleep_ms(long ms)
 
 int wx_ilink_daemon(WxConf *c, long poll_timeout_ms)
 {
-    long retry_ms = env_ms("WXPUSH_RETRY_MS", DEFAULT_RETRY_MS);
-    long backoff_ms = env_ms("WXPUSH_BACKOFF_MS", DEFAULT_BACKOFF_MS);
+    long retry_ms = (long)wx_env_ms("WXPUSH_RETRY_MS", DEFAULT_RETRY_MS, 0,
+                                    WX_ENV_TIMEOUT_MAX_MS);
+    long backoff_ms = (long)wx_env_ms("WXPUSH_BACKOFF_MS",
+                                      DEFAULT_BACKOFF_MS, 0,
+                                      WX_ENV_TIMEOUT_MAX_MS);
     int failures = 0;
     int was_failure = 0;
 
     if (poll_timeout_ms <= 0) {
-        poll_timeout_ms = env_ms("WXPUSH_POLL_TIMEOUT_MS",
-                                 DEFAULT_POLL_TIMEOUT_MS);
+        poll_timeout_ms = (long)wx_env_ms("WXPUSH_POLL_TIMEOUT_MS",
+                                          DEFAULT_POLL_TIMEOUT_MS, 0,
+                                          WX_ENV_TIMEOUT_MAX_MS);
     }
     if (poll_timeout_ms <= 0) {
         poll_timeout_ms = DEFAULT_POLL_TIMEOUT_MS;
@@ -86,6 +74,16 @@ int wx_ilink_daemon(WxConf *c, long poll_timeout_ms)
         }
         if (rc == WX_ILINK_LOCK_TIMEOUT) {
             fprintf(stderr, "提示：%s，稍后重试\n", err);
+            failures = 0;
+            sleep_ms(retry_ms);
+            continue;
+        }
+        if (rc == WX_ILINK_UNCOMMITTED) {
+            fprintf(stderr,
+                    "警告：已收到消息但会话状态未保存到磁盘，daemon 下一轮"
+                    "会从磁盘重读，不会补交这份响应；其他命令或重启后也"
+                    "看不到这次更新。请稍后重新运行 wxpush bind，或让用户"
+                    "再发一条消息以重新获取凭据\n");
             failures = 0;
             sleep_ms(retry_ms);
             continue;

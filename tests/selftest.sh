@@ -2891,6 +2891,11 @@ run login --bogus
 assert_rc_nonzero "login 未知 flag 退出码非 0"
 assert_err_has "用法：wxpush login" "login 未知 flag 带 usage"
 
+run login --png
+assert_rc_nonzero "login --png 缺值退出码非 0"
+assert_err_has "参数 --png 缺少文件路径" "login --png 缺值给出明确报错"
+assert_err_has "用法：wxpush login" "login --png 缺值带 usage"
+
 run bind --wait
 assert_rc_nonzero "bind --wait 缺值退出码非 0"
 assert_err_has "用法：wxpush bind" "bind --wait 缺值带 usage"
@@ -2912,9 +2917,32 @@ run qr
 assert_rc_nonzero "qr 缺文本退出码非 0"
 assert_err_has "用法：wxpush qr <文本>" "qr 缺文本带 usage"
 
+run qr "https://example.com" extra
+assert_rc_nonzero "qr 多余参数退出码非 0"
+assert_err_has "未知参数：extra" "qr 多余参数给出明确报错"
+assert_err_has "用法：wxpush qr <文本>" "qr 多余参数带 usage"
+
+run qr --bogus
+assert_rc_nonzero "qr 未知 flag 退出码非 0"
+assert_err_has "未知参数：--bogus" "qr 未知 flag 给出明确报错"
+assert_err_has "用法：wxpush qr <文本>" "qr 未知 flag 带 usage"
+
+run qr -- --help
+assert_rc 0 "qr -- --help 退出码为 0"
+if grep -qE '[▀▄█]' "$WORK/out" && ! grep -qF "wxpush qr ——" "$WORK/out"; then
+    ok "qr -- --help 按字面文本渲染而非输出帮助"
+else
+    bad "qr -- --help 应按字面文本渲染二维码"
+fi
+
 run send --image
 assert_rc_nonzero "send --image 缺路径退出码非 0"
 assert_err_has "用法：wxpush send" "send --image 缺路径带 usage"
+
+run send -t
+assert_rc_nonzero "send -t 缺值退出码非 0"
+assert_err_has "参数 -t 缺少标题内容" "send -t 缺值给出明确报错"
+assert_err_has "用法：wxpush send" "send -t 缺值带 usage"
 
 start_mock empty ok confirmed "" full_url ok
 export WXPUSH_CONF_DIR="$WORK/c14"

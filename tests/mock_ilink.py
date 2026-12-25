@@ -17,6 +17,7 @@
                 no-message-id / empty / errcode / drop（始终断开）/
                 drop-once（首次断开，之后成功）/ drop-twice（前两次断开）
   MOCK_SEND_WAIT_UPDATES  fail-once 首次失败前等待的 getupdates 序号（可选）
+  MOCK_SEND_DELAY_MS  sendmessage 响应前的延迟毫秒数（可选，用于模拟并发与超时）
   MOCK_QR       get_qrcode_status 行为：confirmed（默认）/ expired / wait
   MOCK_UPLOAD   getuploadurl 行为：full_url（默认）/ upload_param / no_url /
                 error / errcode / expired / http500 / http500-once /
@@ -40,6 +41,7 @@ LOG_PATH = os.environ.get("MOCK_LOG", "/tmp/wxpush_mock.log")
 UPDATES_MODE = os.environ.get("MOCK_UPDATES", "message")
 SEND_MODE = os.environ.get("MOCK_SEND", "ok")
 SEND_WAIT_UPDATES = int(os.environ.get("MOCK_SEND_WAIT_UPDATES", "0"))
+SEND_DELAY_MS = int(os.environ.get("MOCK_SEND_DELAY_MS", "0"))
 QR_MODE = os.environ.get("MOCK_QR", "confirmed")
 UPLOAD_MODE = os.environ.get("MOCK_UPLOAD", "full_url")
 CDN_MODE = os.environ.get("MOCK_CDN", "ok")
@@ -343,6 +345,8 @@ class Handler(BaseHTTPRequestHandler):
                 payload = json.loads(body.decode("utf-8")) if body else {}
             except (ValueError, UnicodeDecodeError):
                 payload = {}
+            if SEND_DELAY_MS > 0:
+                time.sleep(SEND_DELAY_MS / 1000.0)
             items = (payload.get("msg") or {}).get("item_list") or []
             is_media = any(
                 isinstance(item, dict) and item.get("type") != 1

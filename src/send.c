@@ -3,8 +3,9 @@
  *
  * 默认直接用配置里缓存的 context_token 发送，发送前不做任何 getupdates，
  * 保证零额外延迟。仅当 sendmessage 返回业务失败（ret != 0 且非 -14）时，
- * 完整拉一次 getupdates（最多 40 秒）刷新 context_token / to_user_id，
- * 再重发一次；仍失败则以退出码 1 结束并打印 ret 与 errmsg。
+ * 完整拉一次 getupdates（默认最多 40 秒，WXPUSH_REFRESH_TIMEOUT_MS 可覆盖）
+ * 刷新 context_token / to_user_id，再重发一次；仍失败则以退出码 1 结束并
+ * 打印 ret 与 errmsg。
  * ret == -14 表示 bot_token 失效，直接提示重新登录，不重试。
  * 刷新与重试各最多一次，绝不循环。
  * 缺少 context_token 时由 wx_send_ensure_context 在总等待窗口内循环
@@ -27,7 +28,8 @@
 #define EXIT_ERR 1
 #define SEND_NET_ATTEMPTS 3
 #define SEND_NET_RETRY_MS 300L
-#define SEND_REFRESH_TIMEOUT_MS 40000L
+#define DEFAULT_SEND_TIMEOUT_MS 20000L
+#define DEFAULT_REFRESH_TIMEOUT_MS 40000L
 
 /* post_message 的返回状态 */
 #define POST_OK 0
@@ -48,7 +50,27 @@ static void sleep_ms(long ms)
     nanosleep(&ts, NULL);
 }
 
-/* 仅传输层网络错误才重试；HTTP 4xx/5xx、业务失败和 token 失效都不重试 */
+/* 读取环境变量里的毫秒数；未设置或非法时返回 def */
+static long env_ms(const char *name, long def)
+{
+    const char *v = getenv(name);
+    char *end = NULL;
+    long n;
+
+    if (v == NULL || v[0] == '\0') {
+        return def;
+    }
+    n = strtol(v, &end, 10);
+    if (end == v || *end != '\0' || n <= 0) {
+        return def;
+    }
+    return n;
+}
+
+/*
+ * 仅连接/DNS/传输中断等网络错误才重试；HTTP 4xx/5xx、业务失败、
+ * token 失效以及请求体已上传后的客户端超时（"请求超时"）都不重试。
+ */
 static int is_transport_error(const char *err)
 {
     static const char NET_PREFIX[] = "网络错误：";
@@ -56,8 +78,7 @@ static int is_transport_error(const char *err)
     if (err == NULL || err[0] == '\0') {
         return 0;
     }
-    return strncmp(err, NET_PREFIX, sizeof(NET_PREFIX) - 1) == 0 ||
-           strcmp(err, "请求超时") == 0;
+    return strncmp(err, NET_PREFIX, sizeof(NET_PREFIX) - 1) == 0;
 }
 
 static void format_transport_error(char *out, size_t cap, const char *raw,
@@ -232,14 +253,16 @@ static int post_message_once(WxConf *c, const char *body, int *has_message_id,
     yyjson_doc *doc = NULL;
     yyjson_val *root;
     yyjson_val *mid;
+    long timeout_ms = env_ms("WXPUSH_SEND_TIMEOUT_MS",
+                             DEFAULT_SEND_TIMEOUT_MS);
     int ret;
     int errcode;
 
     if (has_message_id != NULL) {
         *has_message_id = 0;
     }
-    if (wx_ilink_post_json(c, "ilink/bot/sendmessage", body, 20000, &doc, err,
-                           errlen) != 0) {
+    if (wx_ilink_post_json(c, "ilink/bot/sendmessage", body, timeout_ms, &doc,
+                           err, errlen) != 0) {
         return POST_ERROR;
     }
     root = yyjson_doc_get_root(doc);
@@ -312,6 +335,12 @@ static int post_message(WxConf *c, const char *body, int *has_message_id,
             snprintf(err, errlen, "%s", last);
             return rc;
         }
+        if (strcmp(last, "请求超时") == 0) {
+            snprintf(err, errlen,
+                     "发送请求超时：请求体已上传，服务端可能已处理；"
+                     "为避免重复投递不自动重试（curl code=28）");
+            return rc;
+        }
         if (!is_transport_error(last) || attempt == SEND_NET_ATTEMPTS) {
             format_transport_error(err, errlen, last,
                                    is_transport_error(last) ? attempt : 1);
@@ -372,7 +401,9 @@ int wx_send_prepare(WxConf *c, char *err, size_t errlen)
 static int poll_refresh_with_retry(WxConf *c, int *got, char *err,
                                    size_t errlen)
 {
-    long long deadline = wx_now_ms() + SEND_REFRESH_TIMEOUT_MS;
+    long refresh_timeout_ms = env_ms("WXPUSH_REFRESH_TIMEOUT_MS",
+                                     DEFAULT_REFRESH_TIMEOUT_MS);
+    long long deadline = wx_now_ms() + (long long)refresh_timeout_ms;
     char last[512] = "";
     int attempt;
 
@@ -385,7 +416,8 @@ static int poll_refresh_with_retry(WxConf *c, int *got, char *err,
             snprintf(err, errlen, "刷新会话凭据超时");
             return WX_ILINK_TIMEOUT;
         }
-        rc = wx_ilink_poll(c, remaining, got, NULL, last, sizeof(last));
+        rc = wx_ilink_poll(c, remaining, deadline, got, NULL, last,
+                           sizeof(last));
         if (rc != WX_ILINK_ERR || !is_transport_error(last) ||
             attempt == SEND_NET_ATTEMPTS) {
             if (rc == WX_ILINK_ERR && is_transport_error(last) &&
@@ -397,7 +429,7 @@ static int poll_refresh_with_retry(WxConf *c, int *got, char *err,
             return rc;
         }
         {
-            long backoff = SEND_NET_RETRY_MS * attempt;
+            long backoff = SEND_NET_RETRY_MS;
             long left = (long)(deadline - wx_now_ms());
 
             if (left <= backoff) {
@@ -448,15 +480,20 @@ static void append_refresh_diag(char *err, size_t errlen, const char *rerr,
     if (used >= errlen) {
         return;
     }
-    if (is_transport_error(detail)) {
+    if (rrc == WX_ILINK_TIMEOUT) {
         snprintf(err + used, errlen - used,
-                 "；刷新会话凭据失败：%s。请检查网络/DNS、base_url 或 daemon "
-                 "日志后重试",
+                 "；刷新会话凭据失败：长轮询超时，未收到新消息（%s）。"
+                 "请稍后重试，或在微信里给 ClawBot 发一条消息",
                  detail);
     } else if (rrc == WX_ILINK_LOCK_TIMEOUT) {
         snprintf(err + used, errlen - used,
                  "；刷新会话凭据失败：%s。请检查是否有其它 wxpush 进程长期"
                  "占用配置锁",
+                 detail);
+    } else if (is_transport_error(detail)) {
+        snprintf(err + used, errlen - used,
+                 "；刷新会话凭据失败：%s。请检查网络/DNS、base_url 或 daemon "
+                 "日志后重试",
                  detail);
     } else if (rrc == WX_ILINK_ERR) {
         snprintf(err + used, errlen - used,
@@ -504,7 +541,11 @@ int wx_send_item(WxConf *c, const WxSendItem *item, int *has_message_id,
         return WX_ILINK_TOKEN_EXPIRED;
     }
 
-    /* 业务失败：完整刷新一次，拿到新 token 后重发一次 */
+    /*
+     * 业务失败：完整刷新一次，拿到新 token 后重发一次。
+     * 无论刷新返回成功、空响应、超时、等锁还是协议/网络错误，只要内存
+     * 或磁盘已有更新的会话凭据就重发一次；没有新凭据时不重复投递旧凭据。
+     */
     {
         char rerr[512] = "";
         char second_err[512] = "";
@@ -522,13 +563,9 @@ int wx_send_item(WxConf *c, const WxSendItem *item, int *has_message_id,
                         strcmp(c->context_token, sent_context) != 0;
         refreshed = (rrc == WX_ILINK_OK && got);
         if (!refreshed &&
-            (rrc == WX_ILINK_NO_MSG || rrc == WX_ILINK_TIMEOUT ||
-             rrc == WX_ILINK_LOCK_TIMEOUT || rrc == WX_ILINK_OK)) {
-            if (creds_changed ||
-                adopt_newer_shared_conf(c, sent_bot, sent_user,
-                                        sent_context)) {
-                refreshed = 1;
-            }
+            (creds_changed ||
+             adopt_newer_shared_conf(c, sent_bot, sent_user, sent_context))) {
+            refreshed = 1;
         }
         if (!refreshed) {
             append_refresh_diag(err, errlen, rerr, rrc);

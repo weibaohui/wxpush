@@ -46,15 +46,18 @@ int wx_ilink_post_json(const WxConf *c, const char *endpoint, const char *body,
 
 /*
  * 拉一次 getupdates，保存 context_token / to_user_id / 游标。
- * timeout_ms 为本次长轮询超时（毫秒）；next_poll_ms 非空时写入服务端返回的
- * longpolling_timeout_ms（>0 才写入，否则置 0）。
+ * timeout_ms 为本次长轮询超时（毫秒）；outer_deadline_ms 为调用方总窗口的
+ * 绝对截止时间（wx_now_ms 基准），<=0 表示没有总窗口（写回锁最多等 5 秒），
+ * 否则写回锁等待收敛到该截止时间。
+ * next_poll_ms 非空时写入服务端返回的 longpolling_timeout_ms（>0 才写入，
+ * 否则置 0）。
  * got 置 1 表示拿到了可用消息。
  * 返回 WX_ILINK_OK / WX_ILINK_NO_MSG / WX_ILINK_TIMEOUT /
  *      WX_ILINK_LOCK_TIMEOUT /
  *      WX_ILINK_TOKEN_EXPIRED / WX_ILINK_ERR。
  */
-int wx_ilink_poll(WxConf *c, long timeout_ms, int *got, long *next_poll_ms,
-                  char *err, size_t errlen);
+int wx_ilink_poll(WxConf *c, long timeout_ms, long long outer_deadline_ms,
+                  int *got, long *next_poll_ms, char *err, size_t errlen);
 
 /*
  * 在总等待窗口内循环调用 wx_ilink_poll，直到拿到消息或窗口结束。

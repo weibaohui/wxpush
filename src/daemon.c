@@ -74,8 +74,8 @@ int wx_ilink_daemon(WxConf *c, long poll_timeout_ms)
         char err[512] = "";
         long next_poll_ms = 0;
         int got = 0;
-        int rc = wx_ilink_poll(c, poll_timeout_ms, &got, &next_poll_ms, err,
-                               sizeof(err));
+        int rc = wx_ilink_poll(c, poll_timeout_ms, 0, &got, &next_poll_ms,
+                               err, sizeof(err));
 
         if (next_poll_ms > 0) {
             poll_timeout_ms = next_poll_ms;

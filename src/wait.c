@@ -89,7 +89,7 @@ int wx_ilink_bind(WxConf *c, long window_ms, int *got, char *err,
             break;
         }
         timeout_ms = poll_ms < remaining ? poll_ms : remaining;
-        rc = wx_ilink_poll(c, timeout_ms, got, &next_poll_ms, perr,
+        rc = wx_ilink_poll(c, timeout_ms, deadline, got, &next_poll_ms, perr,
                            sizeof(perr));
         if (next_poll_ms > 0) {
             poll_ms = next_poll_ms;

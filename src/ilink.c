@@ -229,9 +229,41 @@ static long poll_lock_timeout_ms(long budget_remaining_ms)
     return wait;
 }
 
+/* 计算写回临界区的有界锁等待；调用方有总窗口时收敛到其剩余预算 */
+static long writeback_lock_timeout_ms(long long outer_deadline_ms)
+{
+    long wait = POLL_LOCK_TIMEOUT_MS;
+
+    if (outer_deadline_ms > 0) {
+        long long remaining = outer_deadline_ms - wx_now_ms();
+
+        if (remaining <= 0) {
+            return 0;
+        }
+        if (remaining < wait) {
+            wait = (long)remaining;
+        }
+    }
+    return wait;
+}
+
+/* 填充一次 getupdates 响应的增量更新 */
+static void fill_poll_update(WxConfPollUpdate *update, int found,
+                             const char *to_user, const char *context,
+                             long long context_at, int has_buf, const char *buf)
+{
+    memset(update, 0, sizeof(*update));
+    update->has_context = found;
+    update->to_user_id = to_user;
+    update->context_token = context;
+    update->context_token_at = context_at;
+    update->has_buf = has_buf;
+    update->get_updates_buf = buf;
+}
+
 /* 拉一次 getupdates */
-int wx_ilink_poll(WxConf *c, long timeout_ms, int *got, long *next_poll_ms,
-                  char *err, size_t errlen)
+int wx_ilink_poll(WxConf *c, long timeout_ms, long long outer_deadline_ms,
+                  int *got, long *next_poll_ms, char *err, size_t errlen)
 {
     const char *ver;
     yyjson_mut_doc *md;
@@ -271,6 +303,9 @@ int wx_ilink_poll(WxConf *c, long timeout_ms, int *got, long *next_poll_ms,
         timeout_ms = 35000L;
     }
     deadline = wx_now_ms() + (long long)timeout_ms;
+    if (outer_deadline_ms > 0 && outer_deadline_ms < deadline) {
+        deadline = outer_deadline_ms;
+    }
 
     /*
      * 短临界区 1：只读取最新配置快照，拿到本次要发出的游标后立即解锁。
@@ -365,29 +400,39 @@ int wx_ilink_poll(WxConf *c, long timeout_ms, int *got, long *next_poll_ms,
     /*
      * 短临界区 2：重新读取磁盘最新配置，按时间戳与游标 CAS 合并后写回。
      * 旧内存快照不会整体覆盖并发进程刚写入的新凭据或新游标。
+     * 等待上限单次 5 秒，并收敛到调用方总窗口的剩余预算。
      */
-    lock_wait = POLL_LOCK_TIMEOUT_MS;
+    lock_wait = writeback_lock_timeout_ms(outer_deadline_ms);
     lock_rc = wx_conf_lock(c->path, lock_wait, &lock_fd);
-    if (lock_rc == 1) {
-        snprintf(err, errlen,
-                 "写回会话状态时等待会话配置锁超时（%ld 毫秒）", lock_wait);
-        return WX_ILINK_LOCK_TIMEOUT;
-    }
     if (lock_rc != 0) {
-        snprintf(err, errlen, "无法锁定会话配置写回：%s", strerror(errno));
-        return WX_ILINK_ERR;
+        WxConf local;
+        WxConfPollUpdate local_update;
+
+        if (lock_rc == 1) {
+            snprintf(err, errlen,
+                     "写回会话状态时等待会话配置锁超时（%ld 毫秒）",
+                     lock_wait);
+        } else {
+            snprintf(err, errlen, "无法锁定会话配置写回：%s",
+                     strerror(errno));
+        }
+        /*
+         * 无法落盘时仍把本轮响应合并进内存，供当前进程（尤其 send 刷新）
+         * 继续使用；游标 CAS 以本次快照为基准，不会凭空回退。
+         */
+        fill_poll_update(&local_update, found, new_user, new_context,
+                         new_context_at, has_buf, new_buf);
+        wx_conf_merge_poll(&local, c, sent_cursor, &local_update);
+        *c = local;
+        fprintf(stderr, "警告：%s；本轮响应仅保留在内存中\n", err);
+        return lock_rc == 1 ? WX_ILINK_LOCK_TIMEOUT : WX_ILINK_ERR;
     }
     if (wx_conf_load(&disk) != 0) {
         disk = *c;
         fprintf(stderr, "警告：无法读取最新会话配置，按当前快照合并\n");
     }
-    memset(&update, 0, sizeof(update));
-    update.has_context = found;
-    update.to_user_id = new_user;
-    update.context_token = new_context;
-    update.context_token_at = new_context_at;
-    update.has_buf = has_buf;
-    update.get_updates_buf = new_buf;
+    fill_poll_update(&update, found, new_user, new_context, new_context_at,
+                     has_buf, new_buf);
     wx_conf_merge_poll(&merged, &disk, sent_cursor, &update);
     *c = merged;
     if (wx_conf_save(&merged) != 0) {

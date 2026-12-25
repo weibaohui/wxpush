@@ -549,7 +549,7 @@ static int cmd_qr(const WxCliCommand *cmd, const char *path, int argc,
             }
             break;
         }
-        if (argv[i][0] == '-' && argv[i][1] == '-') {
+        if (argv[i][0] == '-' && argv[i][1] != '\0') {
             return wx_cli_usage_error(cmd, path, "未知参数：%s", argv[i]);
         }
         if (text == NULL) {

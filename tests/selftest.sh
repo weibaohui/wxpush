@@ -2927,6 +2927,27 @@ assert_rc_nonzero "qr 未知 flag 退出码非 0"
 assert_err_has "未知参数：--bogus" "qr 未知 flag 给出明确报错"
 assert_err_has "用法：wxpush qr <文本>" "qr 未知 flag 带 usage"
 
+run qr -x
+assert_rc_nonzero "qr 未知短选项退出码非 0"
+assert_err_has "未知参数：-x" "qr 未知短选项给出明确报错"
+assert_err_has "用法：wxpush qr <文本>" "qr 未知短选项带 usage"
+
+run qr -
+assert_rc 0 "qr - 退出码为 0"
+if grep -qE '[▀▄█]' "$WORK/out" && ! grep -qF "wxpush qr ——" "$WORK/out"; then
+    ok "qr - 将单个 - 作为文本渲染"
+else
+    bad "qr - 应将单个 - 作为文本渲染"
+fi
+
+run qr -- -h
+assert_rc 0 "qr -- -h 退出码为 0"
+if grep -qE '[▀▄█]' "$WORK/out" && ! grep -qF "wxpush qr ——" "$WORK/out"; then
+    ok "qr -- -h 按字面文本渲染而非帮助"
+else
+    bad "qr -- -h 应按字面文本渲染"
+fi
+
 run qr -- --help
 assert_rc 0 "qr -- --help 退出码为 0"
 if grep -qE '[▀▄█]' "$WORK/out" && ! grep -qF "wxpush qr ——" "$WORK/out"; then

@@ -153,6 +153,10 @@ assert_out_has() {
     if grep -qF -- "$1" "$WORK/out"; then ok "$2"; else bad "$2"; fi
 }
 
+assert_file_has() {
+    if grep -qF -- "$2" "$1"; then ok "$3"; else bad "$3"; fi
+}
+
 assert_err_has() {
     if grep -qF -- "$1" "$WORK/err"; then ok "$2"; else bad "$2"; fi
 }
@@ -2709,6 +2713,310 @@ if clang -std=c99 -Wall -Wextra -O2 -I"$ROOT/src" \
     ok "conf_merge_check：凭据时间戳保护与游标 CAS"
 else
     bad "conf_merge_check 编译或自检失败：$(cat "$WORK/merge.build" "$WORK/merge.out" 2>/dev/null)"
+fi
+
+echo "== 15. CLI help：统一注册、子命令继承与错误提示 =="
+
+# 递归遍历帮助输出中列出的已注册子命令，逐个验证 --help / -h
+check_help_tree() {
+    local args=("$@")
+    local path="wxpush"
+    local key="root"
+    if [ "${#args[@]}" -gt 0 ]; then
+        path="wxpush ${args[*]}"
+        key=$(printf '%s' "${args[*]}" | tr ' ' '_')
+    fi
+    local out="$WORK/help.$key.out"
+    local err="$WORK/help.$key.err"
+
+    local rc
+    if [ "${#args[@]}" -eq 0 ]; then
+        "$BIN" --help >"$out" 2>"$err"
+    else
+        "$BIN" "${args[@]}" --help >"$out" 2>"$err"
+    fi
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+        ok "$path --help 退出码为 0"
+    else
+        bad "$path --help 退出码为 0（实际 rc=$rc）"
+    fi
+    if [ ! -s "$err" ]; then
+        ok "$path --help 仅输出到 stdout"
+    else
+        bad "$path --help 不应输出到 stderr：$(tr '\n' ' ' <"$err")"
+    fi
+    assert_file_has "$out" "用法：" "$path --help 含用法"
+    assert_file_has "$out" "$path" "$path --help 含完整命令路径"
+    assert_file_has "$out" "可用子命令：" "$path --help 含可用子命令段"
+    assert_file_has "$out" "选项：" "$path --help 含选项段"
+    assert_file_has "$out" "-h, --help" "$path --help 列出 -h/--help"
+    assert_file_has "$out" "示例：" "$path --help 含示例"
+
+    if [ "${#args[@]}" -eq 0 ]; then
+        "$BIN" -h >"$out.h" 2>"$err.h"
+    else
+        "$BIN" "${args[@]}" -h >"$out.h" 2>"$err.h"
+    fi
+    rc=$?
+    if [ "$rc" -eq 0 ] && cmp -s "$out" "$out.h" && [ ! -s "$err.h" ]; then
+        ok "$path -h 与 --help 一致"
+    else
+        bad "$path -h 与 --help 不一致"
+    fi
+
+    local subs
+    subs=$(python3 - "$out" <<'PY'
+import sys
+
+lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+try:
+    i = lines.index("可用子命令：") + 1
+except ValueError:
+    sys.exit(0)
+while i < len(lines):
+    line = lines[i]
+    i += 1
+    if not line.strip():
+        break
+    if line.strip() == "（无）":
+        continue
+    print(line.strip().split()[0])
+PY
+)
+    if [ -z "$subs" ]; then
+        assert_file_has "$out" "（无）" "$path --help 标明无子命令"
+        return 0
+    fi
+    local sub
+    for sub in $subs; do
+        if [ "${#args[@]}" -eq 0 ]; then
+            check_help_tree "$sub"
+        else
+            check_help_tree "${args[@]}" "$sub"
+        fi
+    done
+}
+
+check_help_tree
+
+run --help
+assert_rc 0 "wxpush --help 退出码为 0"
+assert_out_has "用法：" "wxpush --help 含用法"
+assert_out_has "可用子命令：" "wxpush --help 含可用子命令"
+assert_out_has "选项：" "wxpush --help 含 flags"
+assert_out_has "示例：" "wxpush --help 含示例"
+
+run -h
+assert_rc 0 "wxpush -h 退出码为 0"
+assert_out_has "可用子命令：" "wxpush -h 输出顶层帮助"
+
+run help
+assert_rc 0 "wxpush help 退出码为 0"
+assert_out_has "可用子命令：" "wxpush help 输出顶层帮助"
+
+run help send
+assert_rc 0 "wxpush help send 退出码为 0"
+assert_out_has "wxpush send ——" "wxpush help send 输出子命令帮助"
+assert_out_has "--image <path>" "wxpush help send 含 send flags"
+
+run help bogus
+assert_rc_nonzero "wxpush help bogus 退出码非 0"
+assert_err_has "未知命令：bogus" "wxpush help bogus 报未知命令"
+assert_err_has "用法：wxpush" "wxpush help bogus 带 usage"
+
+run login --help
+assert_rc 0 "login --help 退出码为 0"
+assert_out_has "--png <path>" "login --help 含 --png 说明"
+
+run bind --help
+assert_rc 0 "bind --help 退出码为 0"
+assert_out_has "--wait <秒>" "bind --help 含 --wait 说明"
+
+run send --help
+assert_rc 0 "send --help 退出码为 0"
+assert_out_has "-t, --title" "send --help 含 --title 说明"
+assert_out_has "--image <path>" "send --help 含 --image 说明"
+
+run daemon --help
+assert_rc 0 "daemon --help 退出码为 0"
+assert_out_has "--poll-timeout <秒>" "daemon --help 含 --poll-timeout 说明"
+
+run qr --help
+assert_rc 0 "qr --help 退出码为 0"
+assert_out_has "wxpush qr <文本>" "qr --help 含用法"
+if grep -qF "▀" "$WORK/out"; then
+    bad "qr --help 未误渲染二维码"
+else
+    ok "qr --help 未误渲染二维码"
+fi
+
+run status --help
+assert_rc 0 "status --help 退出码为 0"
+assert_out_has "wxpush status" "status --help 含用法"
+if grep -qF "配置文件：" "$WORK/out"; then
+    bad "status --help 未误执行 status"
+else
+    ok "status --help 未误执行 status"
+fi
+
+run
+assert_rc_nonzero "缺失子命令退出码非 0"
+assert_err_has "缺少子命令" "缺失子命令给出明确报错"
+assert_err_has "用法：wxpush" "缺失子命令带 usage"
+if [ ! -s "$WORK/out" ]; then ok "缺失子命令不写 stdout"; else bad "缺失子命令不应写 stdout"; fi
+
+run bogus
+assert_rc_nonzero "未知子命令退出码非 0"
+assert_err_has "未知命令：bogus" "未知子命令给出明确报错"
+assert_err_has "用法：wxpush" "未知子命令带 usage"
+if [ ! -s "$WORK/out" ]; then ok "未知子命令不写 stdout"; else bad "未知子命令不应写 stdout"; fi
+
+run bogus --help
+assert_rc_nonzero "未知子命令 --help 仍报错"
+assert_err_has "未知命令：bogus" "未知子命令 --help 报未知命令"
+assert_err_has "用法：wxpush" "未知子命令 --help 带 usage"
+if [ ! -s "$WORK/out" ]; then
+    ok "未知子命令 --help 不输出帮助到 stdout"
+else
+    bad "未知子命令 --help 不应输出帮助到 stdout"
+fi
+
+run send --bogus
+assert_rc_nonzero "send 未知 flag 退出码非 0"
+assert_err_has "未知参数：--bogus" "send 未知 flag 给出明确报错"
+assert_err_has "用法：wxpush send" "send 未知 flag 带 usage"
+
+run login --bogus
+assert_rc_nonzero "login 未知 flag 退出码非 0"
+assert_err_has "用法：wxpush login" "login 未知 flag 带 usage"
+
+run login --png
+assert_rc_nonzero "login --png 缺值退出码非 0"
+assert_err_has "参数 --png 缺少文件路径" "login --png 缺值给出明确报错"
+assert_err_has "用法：wxpush login" "login --png 缺值带 usage"
+
+run bind --wait
+assert_rc_nonzero "bind --wait 缺值退出码非 0"
+assert_err_has "用法：wxpush bind" "bind --wait 缺值带 usage"
+
+run daemon --poll-timeout
+assert_rc_nonzero "daemon --poll-timeout 缺值退出码非 0"
+assert_err_has "用法：wxpush daemon" "daemon --poll-timeout 缺值带 usage"
+
+run status extra
+assert_rc_nonzero "status 多余参数退出码非 0"
+assert_err_has "用法：wxpush status" "status 多余参数带 usage"
+if grep -qF "配置文件：" "$WORK/out"; then
+    bad "status 多余参数未误执行"
+else
+    ok "status 多余参数未误执行"
+fi
+
+run qr
+assert_rc_nonzero "qr 缺文本退出码非 0"
+assert_err_has "用法：wxpush qr <文本>" "qr 缺文本带 usage"
+
+run qr "https://example.com" extra
+assert_rc_nonzero "qr 多余参数退出码非 0"
+assert_err_has "未知参数：extra" "qr 多余参数给出明确报错"
+assert_err_has "用法：wxpush qr <文本>" "qr 多余参数带 usage"
+
+run qr --bogus
+assert_rc_nonzero "qr 未知 flag 退出码非 0"
+assert_err_has "未知参数：--bogus" "qr 未知 flag 给出明确报错"
+assert_err_has "用法：wxpush qr <文本>" "qr 未知 flag 带 usage"
+
+run qr -x
+assert_rc_nonzero "qr 未知短选项退出码非 0"
+assert_err_has "未知参数：-x" "qr 未知短选项给出明确报错"
+assert_err_has "用法：wxpush qr <文本>" "qr 未知短选项带 usage"
+
+run qr -
+assert_rc 0 "qr - 退出码为 0"
+if grep -qE '[▀▄█]' "$WORK/out" && ! grep -qF "wxpush qr ——" "$WORK/out"; then
+    ok "qr - 将单个 - 作为文本渲染"
+else
+    bad "qr - 应将单个 - 作为文本渲染"
+fi
+
+run qr -- -h
+assert_rc 0 "qr -- -h 退出码为 0"
+if grep -qE '[▀▄█]' "$WORK/out" && ! grep -qF "wxpush qr ——" "$WORK/out"; then
+    ok "qr -- -h 按字面文本渲染而非帮助"
+else
+    bad "qr -- -h 应按字面文本渲染"
+fi
+
+run qr -- --help
+assert_rc 0 "qr -- --help 退出码为 0"
+if grep -qE '[▀▄█]' "$WORK/out" && ! grep -qF "wxpush qr ——" "$WORK/out"; then
+    ok "qr -- --help 按字面文本渲染而非输出帮助"
+else
+    bad "qr -- --help 应按字面文本渲染二维码"
+fi
+
+run send --image
+assert_rc_nonzero "send --image 缺路径退出码非 0"
+assert_err_has "用法：wxpush send" "send --image 缺路径带 usage"
+
+run send -t
+assert_rc_nonzero "send -t 缺值退出码非 0"
+assert_err_has "参数 -t 缺少标题内容" "send -t 缺值给出明确报错"
+assert_err_has "用法：wxpush send" "send -t 缺值带 usage"
+
+start_mock empty ok confirmed "" full_url ok
+export WXPUSH_CONF_DIR="$WORK/c14"
+write_conf "$WXPUSH_CONF_DIR" seed-token ctx-help wxid_help
+run send --help
+assert_rc 0 "有登录态时 send --help 退出码为 0"
+assert_out_has "wxpush send ——" "有登录态时 send --help 输出帮助"
+assert_err_not_has "还没登录" "send --help 不检查登录态"
+run send --image "$MEDIA_DIR/pic.png" --help
+assert_rc 0 "send --image ... --help 退出码为 0"
+assert_out_has "wxpush send ——" "send --image ... --help 输出帮助"
+run send -t x --help
+assert_rc 0 "send 选项值后的 --help 退出码为 0"
+assert_out_has "wxpush send ——" "send 选项值后的 --help 输出帮助"
+run send --bogus
+assert_rc_nonzero "有登录态时 send --bogus 退出码非 0"
+check_log "help 与未知参数不发起任何网络请求" '
+import os, sys
+sys.exit(0 if not [l for l in open(os.environ["LOG"]) if l.strip()] else 1)
+'
+run send -- --help
+assert_rc 0 "send -- --help 按字面内容发送"
+check_log "send -- --help 实际发送 --help 文本" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+send = [e for e in es if e["path"].endswith("/sendmessage")]
+sys.exit(0 if len(send) == 1
+         and send[0]["body"]["msg"]["item_list"][0]["text_item"]["text"]
+         == "--help" else 1)
+'
+run send -t --help 正文
+assert_rc 0 "send -t --help 正文 正常发送"
+assert_out_has "已发送" "标题为 --help 时输出已发送"
+run send --title -h 正文
+assert_rc 0 "send --title -h 正文 正常发送"
+assert_out_has "已发送" "标题为 -h 时输出已发送"
+check_log "send 选项值为 -h/--help 时按标题发送" '
+import json, os, sys
+es = [json.loads(l) for l in open(os.environ["LOG"])]
+send = [e for e in es if e["path"].endswith("/sendmessage")]
+texts = [e["body"]["msg"]["item_list"][0]["text_item"]["text"] for e in send]
+sys.exit(0 if texts == ["--help", "--help\n正文", "-h\n正文"] else 1)
+'
+stop_mock
+
+CLI_CHECK="$WORK/cli_check"
+if clang -std=c99 -Wall -Wextra -O2 -I"$ROOT/src" \
+    "$ROOT/tests/cli_check.c" "$ROOT/src/cli.c" \
+    -o "$CLI_CHECK" >"$WORK/cli.build" 2>&1 &&
+    "$CLI_CHECK" >"$WORK/cli.out" 2>&1; then
+    ok "cli_check：嵌套子命令与 help/错误分发自检"
+else
+    bad "cli_check 失败：$(tr '\n' ' ' <"$WORK/cli.out" 2>/dev/null)"
 fi
 
 echo

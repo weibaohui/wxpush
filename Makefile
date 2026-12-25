@@ -9,6 +9,7 @@ endif
 
 SRC = \
 	src/main.c \
+	src/cli.c \
 	src/conf.c \
 	src/crypto.c \
 	src/http.c \
